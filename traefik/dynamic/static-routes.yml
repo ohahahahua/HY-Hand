@@ -1,0 +1,31 @@
+# 静态路由配置（生产环境）
+http:
+  routers:
+    # 主 API 服务路由
+    api-router:
+      rule: "PathPrefix(`/api`)"
+      service: api-service
+      entryPoints:
+        - web
+      priority: 100
+
+    # 前端路由
+    frontend-router:
+      rule: "PathPrefix(`/`)"
+      service: frontend-service
+      entryPoints:
+        - web
+      priority: 1  # 最低优先级，作为默认路由
+
+  services:
+    # 主 API 服务
+    api-service:
+      loadBalancer:
+        servers:
+          - url: "http://api:8080"
+
+    # 前端服务（生产环境 nginx 80 端口）
+    frontend-service:
+      loadBalancer:
+        servers:
+          - url: "http://frontend:80"

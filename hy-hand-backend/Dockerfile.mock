@@ -1,0 +1,22 @@
+# Gemini Mock Server Dockerfile
+FROM golang:1.25-alpine
+
+WORKDIR /app
+
+# 复制代码
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+# 构建 Mock 服务
+RUN go build -o /mock-server ./cmd/mock
+
+# 创建 mock 数据目录
+RUN mkdir -p /app/mock
+
+EXPOSE 8090
+
+ENV MOCK_PORT=8090
+
+CMD ["/mock-server"]

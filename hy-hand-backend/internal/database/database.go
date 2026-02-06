@@ -1,0 +1,186 @@
+package database
+
+import (
+	"database/sql"
+	"fmt"
+	"log"
+
+	"github.com/hy-hand/backend/internal/config"
+	"github.com/hy-hand/backend/internal/database/models"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+)
+
+// DB 全局数据库实例
+var DB *gorm.DB
+
+// ensureDatabaseExists 确保数据库存在，如果不存在则创建
+func ensureDatabaseExists(cfg *config.DatabaseConfig) error {
+	// 先连接到默认的 postgres 数据库
+	dsn := fmt.Sprintf(
+		"host=%s port=%s user=%s password=%s dbname=postgres sslmode=disable",
+		cfg.Host, cfg.Port, cfg.User, cfg.Password,
+	)
+
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return fmt.Errorf("failed to connect to postgres: %w", err)
+	}
+	defer db.Close()
+
+	// 检查目标数据库是否存在
+	var exists bool
+	query := fmt.Sprintf("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = '%s')", cfg.DBName)
+	err = db.QueryRow(query).Scan(&exists)
+	if err != nil {
+		return fmt.Errorf("failed to check database existence: %w", err)
+	}
+
+	// 如果数据库不存在，则创建
+	if !exists {
+		log.Printf("Database '%s' does not exist, creating...", cfg.DBName)
+		_, err = db.Exec(fmt.Sprintf("CREATE DATABASE %s", cfg.DBName))
+		if err != nil {
+			return fmt.Errorf("failed to create database: %w", err)
+		}
+		log.Printf("Database '%s' created successfully", cfg.DBName)
+	} else {
+		log.Printf("Database '%s' already exists", cfg.DBName)
+	}
+
+	return nil
+}
+
+// Connect 连接数据库（自动创建数据库如果不存在）
+func Connect(cfg *config.DatabaseConfig) error {
+	// 先确保数据库存在
+	if err := ensureDatabaseExists(cfg); err != nil {
+		return err
+	}
+
+	// 连接到目标数据库
+	dsn := fmt.Sprintf(
+		"host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
+		cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.DBName,
+	)
+
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	if err != nil {
+		return fmt.Errorf("failed to connect database: %w", err)
+	}
+
+	DB = db
+	return nil
+}
+
+// AutoMigrate 自动迁移数据库表
+func AutoMigrate() error {
+	// 执行自定义迁移：删除已废弃的列
+	if err := runCustomMigrations(); err != nil {
+		log.Printf("Warning: custom migration failed: %v", err)
+	}
+	
+	err := DB.AutoMigrate(
+		&models.LLMConfig{},
+		&models.MCPServer{},
+		&models.Agent{},
+		&models.AgentMCPServerBinding{},
+		&models.TaskExecution{},
+		&models.AgentCall{},
+		&models.LLMCall{},
+	)
+	if err != nil {
+		return err
+	}
+
+	// 初始化系统 Agent
+	if err := initSystemAgents(); err != nil {
+		log.Printf("Warning: failed to initialize system agents: %v", err)
+	}
+
+	return nil
+}
+
+// initSystemAgents 初始化系统 Agent
+func initSystemAgents() error {
+	// 遍历所有系统 Agent 默认配置
+	for agentID, defaults := range models.SystemAgentDefaults {
+		var existing models.Agent
+		result := DB.Where("id = ?", agentID).First(&existing)
+		
+		if result.Error != nil {
+			// 不存在，创建新的系统 Agent
+			systemType := ""
+			if agentID == models.SystemAgentIDCapabilityExtractor {
+				systemType = models.SystemAgentTypeCapabilityExtractor
+			}
+			
+			agent := &models.Agent{
+				ID:          agentID,
+				Name:        defaults.Name,
+				Description: defaults.Description,
+				IsSystem:    true,
+				SystemType:  systemType,
+				Status:      "stopped",
+				Config:      defaults.Config,
+			}
+			
+			if err := DB.Create(agent).Error; err != nil {
+				return fmt.Errorf("failed to create system agent %s: %w", agentID, err)
+			}
+			log.Printf("System agent '%s' created successfully", defaults.Name)
+		} else {
+			// 已存在，确保 is_system 和 system_type 字段正确
+			systemType := ""
+			if agentID == models.SystemAgentIDCapabilityExtractor {
+				systemType = models.SystemAgentTypeCapabilityExtractor
+			}
+			
+			updates := map[string]interface{}{
+				"is_system":   true,
+				"system_type": systemType,
+			}
+			
+			// 如果 config 中没有 system_prompt，则恢复默认值
+			if existing.Config == nil {
+				existing.Config = models.JSONB{}
+			}
+			if _, hasPrompt := existing.Config["system_prompt"]; !hasPrompt {
+				updates["config"] = defaults.Config
+				updates["name"] = defaults.Name
+				updates["description"] = defaults.Description
+			}
+			
+			if err := DB.Model(&existing).Updates(updates).Error; err != nil {
+				log.Printf("Warning: failed to update system agent %s: %v", agentID, err)
+			} else {
+				log.Printf("System agent '%s' updated", defaults.Name)
+			}
+		}
+	}
+	
+	return nil
+}
+
+// runCustomMigrations 执行自定义迁移
+func runCustomMigrations() error {
+	// 删除 agents 表中已废弃的 type 列
+	if DB.Migrator().HasColumn(&models.Agent{}, "type") {
+		log.Println("Dropping deprecated 'type' column from agents table...")
+		if err := DB.Migrator().DropColumn(&models.Agent{}, "type"); err != nil {
+			return fmt.Errorf("failed to drop type column: %w", err)
+		}
+		log.Println("Column 'type' dropped successfully")
+	}
+	return nil
+}
+
+// Close 关闭数据库连接
+func Close() error {
+	sqlDB, err := DB.DB()
+	if err != nil {
+		return err
+	}
+	return sqlDB.Close()
+}

@@ -1,0 +1,355 @@
+---
+description: HY-Hand 项目开发标准和规范
+globs: ["**/*.go", "**/*.py", "**/*.ts", "**/*.js", "cmd/**/*", "internal/**/*"]
+alwaysApply: true
+---
+
+# HY-Hand 开发标准和规范
+
+## 服务启动规范
+
+### 强制要求
+
+**✅ 允许的启动方式**：
+1. 直接使用命令行启动服务
+   ```bash
+   # Go 服务
+   go run cmd/api/main.go
+   
+   # Node.js 服务
+   node server.js
+   npm run dev
+   
+   # Python 服务
+   python main.py
+   ```
+
+2. 使用 Makefile 作为便捷封装（可选）
+   ```bash
+   make run
+   make dev
+   ```
+
+3. 使用 Docker/Docker Compose
+   ```bash
+   docker-compose up
+   ```
+
+**❌ 禁止的启动方式**：
+1. 禁止使用 Shell 脚本启动
+   ```bash
+   # ❌ 不允许
+   ./start.sh
+   ./startup.bat
+   ```
+
+2. 禁止使用复杂的启动脚本
+   ```bash
+   # ❌ 不允许
+   bash scripts/start-all-services.sh
+   ```
+
+### 设计理由
+
+1. **透明性**：命令行启动过程清晰可见，便于理解和调试
+2. **可控性**：避免脚本中的隐藏逻辑和环境依赖
+3. **容器化友好**：直接命令更适合容器化部署
+4. **跨平台兼容性**：减少平台特定的脚本问题
+5. **调试便利**：可以直接添加调试参数和环境变量
+
+### 实现示例
+
+**✅ 正确的 Dockerfile**：
+```dockerfile
+# 直接运行二进制文件或命令
+CMD ["./hy-hand-api"]
+
+# 或者使用 go run
+CMD ["go", "run", "cmd/api/main.go"]
+```
+
+**❌ 错误的 Dockerfile**：
+```dockerfile
+# 不要使用脚本
+CMD ["./scripts/start.sh"]
+```
+
+**✅ 正确的 Makefile**（作为便捷封装）：
+```makefile
+.PHONY: run
+run:
+	go run cmd/api/main.go
+
+.PHONY: dev
+dev:
+	go run cmd/api/main.go --debug
+```
+
+## 错误输出详细化规范
+
+### 强制要求
+
+**所有错误输出必须包含**：
+
+1. **错误类型和错误码**
+   ```go
+   log.Error("Database connection failed (ERR_DB_001)")
+   ```
+
+2. **错误发生的具体位置**
+   ```go
+   log.Error("Error in internal/database/database.go:Connect() line 42")
+   ```
+
+3. **错误上下文**
+   ```go
+   log.Error("Failed to connect database")
+   log.Error("  Host: %s", cfg.Host)
+   log.Error("  Port: %s", cfg.Port)
+   log.Error("  Database: %s", cfg.DBName)
+   log.Error("  User: %s", cfg.User)
+   ```
+
+4. **错误堆栈信息**（Go 示例）
+   ```go
+   import "github.com/pkg/errors"
+   
+   err := someFunction()
+   if err != nil {
+       log.Error("Operation failed: %+v", errors.WithStack(err))
+   }
+   ```
+
+### 配置控制
+
+**环境变量控制**：
+```bash
+# 开启详细错误输出（默认）
+DEBUG_MODE=true
+LOG_LEVEL=debug
+
+# 关闭详细错误输出（生产环境可选）
+DEBUG_MODE=false
+LOG_LEVEL=error
+```
+
+**命令行参数控制**：
+```bash
+# 开启详细输出
+go run cmd/api/main.go --verbose
+go run cmd/api/main.go --debug
+
+# 关闭详细输出
+go run cmd/api/main.go --quiet
+```
+
+### 实现示例
+
+**Go 语言示例**：
+
+```go
+package logger
+
+import (
+    "fmt"
+    "os"
+    "runtime"
+    "github.com/pkg/errors"
+)
+
+type Logger struct {
+    verbose bool
+}
+
+func NewLogger() *Logger {
+    verbose := os.Getenv("DEBUG_MODE") != "false" // 默认为 true
+    return &Logger{verbose: verbose}
+}
+
+func (l *Logger) Error(err error, msg string, context map[string]interface{}) {
+    fmt.Printf("[ERROR] %s\n", msg)
+    
+    if l.verbose {
+        // 错误类型
+        fmt.Printf("  Error: %v\n", err)
+        
+        // 调用位置
+        _, file, line, ok := runtime.Caller(1)
+        if ok {
+            fmt.Printf("  Location: %s:%d\n", file, line)
+        }
+        
+        // 上下文信息
+        if context != nil {
+            fmt.Println("  Context:")
+            for k, v := range context {
+                fmt.Printf("    %s: %v\n", k, v)
+            }
+        }
+        
+        // 堆栈信息
+        fmt.Printf("  Stack trace:\n%+v\n", errors.WithStack(err))
+    }
+}
+```
+
+**使用示例**：
+
+```go
+func Connect(cfg *DatabaseConfig) error {
+    db, err := sql.Open("postgres", cfg.DSN())
+    if err != nil {
+        logger.Error(err, "Failed to connect database", map[string]interface{}{
+            "host":     cfg.Host,
+            "port":     cfg.Port,
+            "database": cfg.DBName,
+            "user":     cfg.User,
+        })
+        return err
+    }
+    return nil
+}
+```
+
+**输出示例**（verbose=true）：
+```
+[ERROR] Failed to connect database
+  Error: pq: password authentication failed for user "postgres"
+  Location: internal/database/database.go:42
+  Context:
+    host: localhost
+    port: 5432
+    database: hy_hand
+    user: postgres
+  Stack trace:
+    main.Connect
+        /app/internal/database/database.go:42
+    main.main
+        /app/cmd/api/main.go:25
+    runtime.main
+        /usr/local/go/src/runtime/proc.go:250
+```
+
+**输出示例**（verbose=false）：
+```
+[ERROR] Failed to connect database
+```
+
+### TypeScript/JavaScript 示例
+
+```typescript
+interface ErrorContext {
+    [key: string]: any;
+}
+
+class Logger {
+    private verbose: boolean;
+
+    constructor() {
+        this.verbose = process.env.DEBUG_MODE !== 'false'; // 默认为 true
+    }
+
+    error(err: Error, message: string, context?: ErrorContext) {
+        console.error(`[ERROR] ${message}`);
+        
+        if (this.verbose) {
+            console.error(`  Error: ${err.message}`);
+            
+            if (err.stack) {
+                console.error(`  Stack trace:\n${err.stack}`);
+            }
+            
+            if (context) {
+                console.error('  Context:');
+                Object.entries(context).forEach(([key, value]) => {
+                    console.error(`    ${key}: ${value}`);
+                });
+            }
+        }
+    }
+}
+```
+
+### Python 示例
+
+```python
+import logging
+import traceback
+import os
+
+class DetailedLogger:
+    def __init__(self):
+        self.verbose = os.getenv('DEBUG_MODE', 'true').lower() != 'false'
+        
+    def error(self, message: str, exception: Exception = None, context: dict = None):
+        logging.error(f"[ERROR] {message}")
+        
+        if self.verbose:
+            if exception:
+                logging.error(f"  Exception: {str(exception)}")
+                logging.error(f"  Type: {type(exception).__name__}")
+                logging.error(f"  Stack trace:\n{traceback.format_exc()}")
+            
+            if context:
+                logging.error("  Context:")
+                for key, value in context.items():
+                    logging.error(f"    {key}: {value}")
+```
+
+## 总结
+
+### 核心原则
+
+1. **服务启动**：透明、可控、直接命令
+2. **错误输出**：详细、可配置、默认开启
+
+### 检查清单
+
+启动代码审查时检查：
+- [ ] 是否使用了脚本启动？
+- [ ] Makefile 是否只是命令的封装？
+- [ ] Docker CMD 是否直接执行命令？
+
+错误处理审查时检查：
+- [ ] 错误是否包含类型信息？
+- [ ] 错误是否包含位置信息？
+- [ ] 错误是否包含上下文？
+- [ ] 错误是否包含堆栈？
+- [ ] 是否支持配置控制？
+- [ ] 默认是否输出详细信息？
+
+### 违规示例
+
+**❌ 错误的服务启动**：
+```bash
+#!/bin/bash
+# start.sh
+export DB_HOST=localhost
+export DB_PORT=5432
+go run cmd/api/main.go
+```
+
+**✅ 正确的服务启动**：
+```bash
+# 直接运行，环境变量由 .env 或系统提供
+go run cmd/api/main.go
+```
+
+**❌ 错误的错误输出**：
+```go
+if err != nil {
+    log.Error("Database error")
+    return err
+}
+```
+
+**✅ 正确的错误输出**：
+```go
+if err != nil {
+    log.Error("Failed to connect database: %v", err)
+    log.Error("Connection details: host=%s, port=%s, db=%s", 
+        cfg.Host, cfg.Port, cfg.DBName)
+    log.Error("Stack trace: %+v", errors.WithStack(err))
+    return err
+}
+```

@@ -1,0 +1,132 @@
+# =========================
+# OS Generated Files
+# =========================
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+
+# =========================
+# IDE / Editor
+# =========================
+.idea/
+.vscode/
+*.swp
+*.swo
+*.sublime-workspace
+*.sublime-project
+.project
+.classpath
+.settings/
+
+# =========================
+# Go Backend
+# =========================
+# Binary files
+hy-hand-backend/hy-hand-backend
+hy-hand-backend/hy-hand-backend.exe
+hy-hand-backend/*.exe
+hy-hand-backend/bin/
+hy-hand-backend/vendor/
+
+# Go build cache
+hy-hand-backend/go.work
+hy-hand-backend/go.work.sum
+
+# Test coverage
+hy-hand-backend/*.out
+hy-hand-backend/coverage.html
+
+# Environment files
+hy-hand-backend/.env
+.env
+.env.local
+.env.*.local
+*.env
+
+# =========================
+# Vue Frontend
+# =========================
+# Dependencies
+hy-hand-frontend/node_modules/
+node_modules/
+
+# Build output
+hy-hand-frontend/dist/
+
+# Logs
+hy-hand-frontend/npm-debug.log*
+hy-hand-frontend/yarn-debug.log*
+hy-hand-frontend/yarn-error.log*
+hy-hand-frontend/pnpm-debug.log*
+*.log
+
+# Local env files
+hy-hand-frontend/.env.local
+hy-hand-frontend/.env.*.local
+
+# Editor directories and files
+hy-hand-frontend/*.local
+
+# TypeScript cache
+hy-hand-frontend/*.tsbuildinfo
+
+# =========================
+# Docker
+# =========================
+# Docker volumes data
+docker-data/
+data/
+volumes/
+
+# =========================
+# Traefik
+# =========================
+# Dynamic generated configs (keep static-routes.yml)
+traefik/dynamic-dev/agent-*.yml
+traefik/acme.json
+traefik/letsencrypt/
+
+# =========================
+# Database
+# =========================
+*.db
+*.sqlite
+*.sqlite3
+postgres-data/
+mysql-data/
+redis-data/
+
+# =========================
+# Logs & Temp Files
+# =========================
+logs/
+*.log
+tmp/
+temp/
+*.tmp
+*.temp
+*.bak
+*.backup
+
+# =========================
+# Secrets & Credentials
+# =========================
+*.pem
+*.key
+*.crt
+*.p12
+secrets/
+credentials/
+
+# =========================
+# Build & Cache
+# =========================
+build/
+dist/
+.cache/
+.parcel-cache/

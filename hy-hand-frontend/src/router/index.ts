@@ -1,0 +1,67 @@
+import { createRouter, createWebHistory } from 'vue-router'
+import type { RouteRecordRaw } from 'vue-router'
+
+const routes: RouteRecordRaw[] = [
+  {
+    path: '/',
+    component: () => import('@/layouts/MainLayout.vue'),
+    redirect: '/dashboard',
+    children: [
+      {
+        path: 'dashboard',
+        name: 'Dashboard',
+        component: () => import('@/views/Dashboard.vue'),
+        meta: { title: '仪表板', icon: 'DataAnalysis' }
+      },
+      {
+        path: 'agents',
+        name: 'Agents',
+        component: () => import('@/views/agents/AgentList.vue'),
+        meta: { title: 'Agent 管理', icon: 'User' }
+      },
+      {
+        path: 'agents/:id/config',
+        name: 'AgentConfig',
+        component: () => import('@/views/agents/AgentConfig.vue'),
+        meta: { title: 'Agent 配置', hidden: true }
+      },
+      {
+        path: 'registry',
+        name: 'Registry',
+        component: () => import('@/views/registry/RegistryMonitor.vue'),
+        meta: { title: 'Registry 监控', icon: 'Monitor' }
+      },
+      {
+        path: 'llm',
+        name: 'LLM',
+        component: () => import('@/views/llm/LLMConfig.vue'),
+        meta: { title: 'LLM 配置', icon: 'Setting' }
+      },
+      {
+        path: 'mcp',
+        name: 'MCP',
+        component: () => import('@/views/mcp/MCPManagement.vue'),
+        meta: { title: 'MCP 管理', icon: 'Connection' }
+      },
+      {
+        path: 'monitoring',
+        name: 'Monitoring',
+        component: () => import('@/views/monitoring/TaskMonitoring.vue'),
+        meta: { title: '任务监控', icon: 'View' }
+      },
+      {
+        path: 'research',
+        name: 'DeepResearch',
+        component: () => import('@/views/research/DeepResearch.vue'),
+        meta: { title: 'Deep Research', icon: 'Search' }
+      }
+    ]
+  }
+]
+
+const router = createRouter({
+  history: createWebHistory(import.meta.env.BASE_URL),
+  routes
+})
+
+export default router

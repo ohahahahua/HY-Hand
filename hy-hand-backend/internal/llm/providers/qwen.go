@@ -1,0 +1,222 @@
+package providers
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/hy-hand/backend/internal/llm"
+)
+
+// QwenClient 通义千问客户端
+type QwenClient struct {
+	apiKey  string
+	baseURL string
+	model   string
+	config  map[string]interface{}
+	client  *http.Client
+}
+
+// NewQwenClient 创建通义千问客户端
+func NewQwenClient(config llm.ClientConfig) (llm.Client, error) {
+	baseURL := config.BaseURL
+	if baseURL == "" {
+		baseURL = "https://dashscope.aliyuncs.com/api/v1"
+	}
+	return &QwenClient{
+		apiKey:  config.APIKey,
+		baseURL: baseURL,
+		model:   config.Model,
+		config:  config.Options,
+		client:  &http.Client{Timeout: 60 * time.Second},
+	}, nil
+}
+
+// getModel 获取模型名称
+func (c *QwenClient) getModel(options *llm.Options) string {
+	if options != nil && options.Model != "" {
+		return options.Model
+	}
+	return c.model
+}
+
+// QwenRequest 通义千问 API 请求
+type QwenRequest struct {
+	Model      string        `json:"model"`
+	Input      QwenInput     `json:"input"`
+	Parameters QwenParameters `json:"parameters,omitempty"`
+}
+
+// QwenInput 输入
+type QwenInput struct {
+	Messages []QwenMessage `json:"messages"`
+}
+
+// QwenMessage 消息
+type QwenMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// QwenParameters 参数
+type QwenParameters struct {
+	Temperature  float64 `json:"temperature,omitempty"`
+	MaxTokens    int     `json:"max_tokens,omitempty"`
+	ResultFormat string  `json:"result_format,omitempty"`
+	EnableSearch bool    `json:"enable_search,omitempty"`
+}
+
+// QwenResponse 通义千问 API 响应
+type QwenResponse struct {
+	Output struct {
+		Text         string `json:"text"`
+		FinishReason string `json:"finish_reason"`
+		Choices      []struct {
+			Message struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+	} `json:"output"`
+	Usage struct {
+		InputTokens  int `json:"input_tokens"`
+		OutputTokens int `json:"output_tokens"`
+		TotalTokens  int `json:"total_tokens"`
+	} `json:"usage"`
+	RequestID string `json:"request_id"`
+}
+
+// Chat 聊天
+func (c *QwenClient) Chat(ctx context.Context, messages []llm.Message, options *llm.Options) (*llm.Response, error) {
+	// 转换消息格式
+	var qwenMessages []QwenMessage
+	for _, msg := range messages {
+		qwenMessages = append(qwenMessages, QwenMessage{
+			Role:    msg.Role,
+			Content: msg.Content,
+		})
+	}
+
+	// 构建请求
+	temperature := 0.7
+	if options.Temperature > 0 {
+		temperature = options.Temperature
+	}
+	maxTokens := 2048
+	if options.MaxTokens > 0 {
+		maxTokens = options.MaxTokens
+	}
+	
+	req := QwenRequest{
+		Model: c.getModel(options),
+		Input: QwenInput{
+			Messages: qwenMessages,
+		},
+		Parameters: QwenParameters{
+			Temperature:  temperature,
+			MaxTokens:    maxTokens,
+			ResultFormat: "message",
+		},
+	}
+
+	reqBody, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	// 发送请求
+	url := fmt.Sprintf("%s/services/aigc/text-generation/generation", c.baseURL)
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(reqBody))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+
+	resp, err := c.client.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("failed to send request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %w", err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(body))
+	}
+
+	// 解析响应
+	var qwenResp QwenResponse
+	if err := json.Unmarshal(body, &qwenResp); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+
+	// 构建响应
+	content := ""
+	if len(qwenResp.Output.Choices) > 0 {
+		content = qwenResp.Output.Choices[0].Message.Content
+	} else {
+		content = qwenResp.Output.Text
+	}
+
+	// 计算成本（通义千问价格）
+	cost := calculateQwenCost(options.Model, qwenResp.Usage.InputTokens, qwenResp.Usage.OutputTokens)
+
+	return &llm.Response{
+		Message: llm.Message{
+			Role:    "assistant",
+			Content: content,
+		},
+		TokenUsage: llm.TokenUsage{
+			PromptTokens:     qwenResp.Usage.InputTokens,
+			CompletionTokens: qwenResp.Usage.OutputTokens,
+			TotalTokens:      qwenResp.Usage.TotalTokens,
+		},
+		Cost: cost,
+	}, nil
+}
+
+// GetProvider 获取提供商名称
+func (c *QwenClient) GetProvider() string {
+	return "qwen"
+}
+
+// calculateQwenCost 计算通义千问成本
+func calculateQwenCost(model string, inputTokens, outputTokens int) float64 {
+	// Qwen-Max 价格: ¥0.04/1k tokens
+	// Qwen-Plus 价格: ¥0.008/1k tokens
+	// Qwen-Turbo 价格: ¥0.002/1k tokens
+	
+	var pricePerK float64
+	
+	switch model {
+	case "qwen-max", "qwen-max-0428", "qwen-max-0403", "qwen-max-0107":
+		pricePerK = 0.04
+	case "qwen-plus", "qwen-plus-0806", "qwen-plus-0723":
+		pricePerK = 0.008
+	case "qwen-turbo", "qwen-turbo-0624":
+		pricePerK = 0.002
+	case "qwen-long":
+		pricePerK = 0.0005
+	default:
+		// 默认使用 Plus 价格
+		pricePerK = 0.008
+	}
+	
+	totalTokens := inputTokens + outputTokens
+	// 转换人民币到美元（假设汇率 1:7）
+	return float64(totalTokens) / 1000 * pricePerK / 7
+}
+
+func init() {
+	llm.RegisterProvider("qwen", NewQwenClient)
+}

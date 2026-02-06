@@ -1,0 +1,13 @@
+# 开发模式 Dockerfile - Vite HMR 支持
+FROM node:20-alpine
+
+# 设置 npm 镜像
+RUN npm config set registry https://registry.npmmirror.com
+
+WORKDIR /app
+
+EXPOSE 3000
+EXPOSE 24678
+
+# 启动脚本：检查 node_modules，不存在则安装，然后启动
+CMD ["sh", "-c", "[ -d node_modules ] && [ -f node_modules/.package-lock.json ] || npm install && npm run dev -- --host 0.0.0.0"]

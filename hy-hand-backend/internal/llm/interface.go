@@ -1,0 +1,69 @@
+package llm
+
+import (
+	"context"
+)
+
+// Message LLM 消息
+type Message struct {
+	Role    string `json:"role"`    // "system", "user", "assistant"
+	Content string `json:"content"`
+}
+
+// Response LLM 响应
+type Response struct {
+	Message         Message
+	ThinkingProcess string      // 思考过程（如果支持）
+	TokenUsage      TokenUsage
+	Cost            float64
+}
+
+// TokenUsage Token 使用量
+type TokenUsage struct {
+	PromptTokens     int
+	CompletionTokens int
+	TotalTokens      int
+}
+
+// Client LLM 客户端接口
+type Client interface {
+	// Chat 发送聊天消息
+	Chat(ctx context.Context, messages []Message, options *Options) (*Response, error)
+	
+	// StreamChat 流式聊天（可选实现）
+	StreamChat(ctx context.Context, messages []Message, options *Options) (<-chan *Response, error)
+	
+	// GetModels 获取可用模型列表
+	GetModels(ctx context.Context) ([]string, error)
+	
+	// GetProvider 获取提供商名称
+	GetProvider() string
+}
+
+// Options 调用选项
+type Options struct {
+	Model       string
+	Temperature float64
+	MaxTokens   int
+	TopP        float64
+	Stream      bool
+	// 其他参数...
+}
+
+// ClientFactory LLM 客户端工厂接口
+type ClientFactory interface {
+	// CreateClient 创建客户端实例
+	CreateClient(config ClientConfig) (Client, error)
+	
+	// SupportedProviders 获取支持的提供商列表
+	SupportedProviders() []string
+}
+
+// ClientConfig 客户端配置
+type ClientConfig struct {
+	Provider string
+	APIKey   string
+	BaseURL  string
+	Model    string
+	Options  map[string]interface{}
+}

@@ -1,0 +1,153 @@
+// Agent 相关类型
+export interface Agent {
+  id: string
+  name: string
+  description: string
+  status: 'stopped' | 'starting' | 'running' | 'stopping' | 'error'
+  config: Record<string, any>
+  is_system?: boolean       // 是否为系统 Agent（不可删除）
+  system_type?: string      // 系统 Agent 类型
+  created_at: string
+  updated_at: string
+}
+
+// Registry 相关类型
+export interface AgentCard {
+  id: string
+  name: string
+  type: string
+  description: string
+  version: string
+  capabilities: Capability[]
+  status: string
+  endpoint: string
+  metadata?: Record<string, any>
+}
+
+export interface Capability {
+  name: string
+  description: string
+  input_schema: Record<string, any>
+  output_schema: Record<string, any>
+  examples?: Example[]
+}
+
+export interface Example {
+  description: string
+  input: Record<string, any>
+  output: Record<string, any>
+}
+
+export interface RegistryStats {
+  total_agents: number
+  by_type: Record<string, number>
+  by_status: Record<string, number>
+}
+
+// LLM 配置相关类型
+export interface LLMConfig {
+  id: string
+  name: string
+  provider: string
+  model: string
+  api_key: string
+  base_url?: string
+  config: Record<string, any>
+  is_default: boolean
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface LLMProvider {
+  name: string
+  models: string[]
+  default_url: string
+}
+
+// MCP 相关类型
+export interface MCPServer {
+  id: string
+  name: string
+  url: string
+  type: string
+  config: Record<string, any>
+  status: string
+  created_at: string
+  updated_at: string
+}
+
+export interface MCPBinding {
+  agent_id: string
+  mcp_server_id: string
+  priority: number
+  config: Record<string, any>
+}
+
+// 监控相关类型
+export interface TaskExecution {
+  id: string
+  name: string
+  status: 'pending' | 'running' | 'completed' | 'failed'
+  start_time: string
+  end_time?: string
+  duration?: number
+  error?: string
+  created_at: string
+}
+
+export interface AgentCall {
+  id: string
+  task_id: string
+  span_id: string
+  parent_span_id?: string
+  agent_id: string
+  agent_name: string
+  input: Record<string, any>
+  output?: Record<string, any>
+  start_time: string
+  end_time?: string
+  duration?: number
+  error?: string
+  created_at: string
+}
+
+export interface LLMCall {
+  id: string
+  task_id: string
+  span_id: string
+  agent_id: string
+  provider: string
+  model: string
+  input_messages: Message[]
+  output_message?: Message
+  thinking_process?: string
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  start_time: string
+  end_time?: string
+  duration?: number
+  cost: number
+  error?: string
+  created_at: string
+}
+
+export interface Message {
+  role: 'system' | 'user' | 'assistant'
+  content: string
+}
+
+// API 响应类型
+export interface ApiResponse<T = any> {
+  data?: T
+  error?: string
+  message?: string
+}
+
+export interface PaginatedResponse<T> {
+  data: T[]
+  total: number
+  page: number
+  page_size: number
+}

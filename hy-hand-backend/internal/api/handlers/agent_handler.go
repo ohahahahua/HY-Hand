@@ -1,0 +1,854 @@
+package handlers
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/hy-hand/backend/internal/agent"
+	"github.com/hy-hand/backend/internal/database/models"
+	"github.com/hy-hand/backend/internal/llm"
+	"github.com/hy-hand/backend/internal/llm/capabilities"
+	"github.com/hy-hand/backend/internal/registry"
+)
+
+// AgentHandler Agent 管理处理器
+type AgentHandler struct {
+	agentService    *agent.Service
+	llmService      *llm.ConfigService
+	registryService *registry.Service
+	httpClient      *http.Client
+}
+
+// NewAgentHandler 创建 Agent 处理器
+func NewAgentHandler(agentService *agent.Service, llmService *llm.ConfigService, registryService *registry.Service) *AgentHandler {
+	// 创建不使用系统代理的 HTTP 客户端（用于内部 Agent 通信）
+	transport := &http.Transport{
+		Proxy: nil, // 不使用代理
+	}
+	return &AgentHandler{
+		agentService:    agentService,
+		llmService:      llmService,
+		registryService: registryService,
+		httpClient: &http.Client{
+			Timeout:   60 * time.Second,
+			Transport: transport,
+		},
+	}
+}
+
+// CreateAgent 创建 Agent
+func (h *AgentHandler) CreateAgent(c *gin.Context) {
+	var req models.Agent
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	req.ID = uuid.New().String()
+	req.Status = "stopped"
+	
+	if err := h.agentService.CreateAgent(&req); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, req)
+}
+
+// GetAgent 获取 Agent
+func (h *AgentHandler) GetAgent(c *gin.Context) {
+	id := c.Param("id")
+	agent, err := h.agentService.GetAgent(id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Agent not found"})
+		return
+	}
+
+	c.JSON(http.StatusOK, agent)
+}
+
+// ListAgents 列出所有 Agent
+func (h *AgentHandler) ListAgents(c *gin.Context) {
+	agents, err := h.agentService.ListAgents()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	// 结合 registry 实时状态更新 Agent 状态
+	for i := range agents {
+		if agents[i].Status == "running" {
+			// 检查 registry 中是否真的有这个 Agent
+			_, err := h.registryService.GetAgent(agents[i].ID)
+			if err != nil {
+				// registry 中找不到，说明 Agent 已下线，更新数据库状态
+				agents[i].Status = "stopped"
+				h.agentService.MarkAgentStopped(agents[i].ID)
+			}
+		}
+	}
+
+	c.JSON(http.StatusOK, agents)
+}
+
+// UpdateAgent 更新 Agent
+func (h *AgentHandler) UpdateAgent(c *gin.Context) {
+	id := c.Param("id")
+	var req models.Agent
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	// 先获取现有 Agent，保护系统字段
+	existing, err := h.agentService.GetAgent(id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Agent not found"})
+		return
+	}
+
+	// 只更新用户可修改的字段（Name, Description, Config）
+	// is_system, system_type 是系统字段，不允许修改
+	existing.Name = req.Name
+	existing.Description = req.Description
+	existing.Config = req.Config
+
+	// 检查 registry 实时状态，同步到数据库
+	if existing.Status == "running" {
+		_, err := h.registryService.GetAgent(existing.ID)
+		if err != nil {
+			// registry 中找不到，说明实际已下线
+			existing.Status = "stopped"
+		}
+	}
+
+	if err := h.agentService.UpdateAgent(existing); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, existing)
+}
+
+// DeleteAgent 删除 Agent
+func (h *AgentHandler) DeleteAgent(c *gin.Context) {
+	id := c.Param("id")
+	if err := h.agentService.DeleteAgent(id); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"message": "Agent deleted"})
+}
+
+// StartAgent 启动 Agent
+func (h *AgentHandler) StartAgent(c *gin.Context) {
+	id := c.Param("id")
+	if err := h.agentService.StartAgent(context.Background(), id); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	// 返回更新后的 Agent（包含新状态）
+	agent, err := h.agentService.GetAgent(id)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"message": "Agent started", "status": "running"})
+		return
+	}
+	c.JSON(http.StatusOK, agent)
+}
+
+// StopAgent 停止 Agent
+func (h *AgentHandler) StopAgent(c *gin.Context) {
+	id := c.Param("id")
+
+	// 1. 先从 Registry 注销（移除路由）
+	if err := h.registryService.Unregister(id); err != nil {
+		// 可能 Agent 本来就没注册，记录但继续
+		log.Printf("[StopAgent] Failed to unregister from registry: %v", err)
+	} else {
+		log.Printf("[StopAgent] Agent unregistered from registry: %s", id)
+	}
+
+	// 2. 再停止容器
+	if err := h.agentService.StopAgent(context.Background(), id); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	// 返回更新后的 Agent（包含新状态）
+	agent, err := h.agentService.GetAgent(id)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"message": "Agent stopped", "status": "stopped"})
+		return
+	}
+	c.JSON(http.StatusOK, agent)
+}
+
+// ExecuteTask 执行任务
+func (h *AgentHandler) ExecuteTask(c *gin.Context) {
+	id := c.Param("id")
+	
+	var input agent.TaskInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	
+	// 设置任务 ID
+	if input.TaskID == "" {
+		input.TaskID = uuid.New().String()
+	}
+	
+	// 将任务 ID 放入 context
+	ctx := context.WithValue(c.Request.Context(), "task_id", input.TaskID)
+	
+	output, err := h.agentService.ExecuteTask(ctx, id, &input)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, output)
+}
+
+// AgentBootstrapResponse Agent 启动配置响应
+type AgentBootstrapResponse struct {
+	ID          string                 `json:"id"`
+	Name        string                 `json:"name"`
+	Description string                 `json:"description"`
+	Type        string                 `json:"type"`
+	Status      string                 `json:"status"`
+	Config      map[string]interface{} `json:"config"`
+	LLMConfig   *llm.ClientConfig      `json:"llm_config,omitempty"`
+}
+
+// GetAgentBootstrap 获取 Agent 启动配置（供容器启动时调用）
+func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
+	id := c.Param("id")
+	
+	// 获取 Agent 基本信息
+	agentModel, err := h.agentService.GetAgent(id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Agent not found"})
+		return
+	}
+	
+	// 构建响应
+	response := AgentBootstrapResponse{
+		ID:          agentModel.ID,
+		Name:        agentModel.Name,
+		Description: agentModel.Description,
+		Status:      agentModel.Status,
+		Config:      agentModel.Config,
+	}
+	
+	// 从 config 获取 agent 类型
+	if t, ok := agentModel.Config["type"].(string); ok && t != "" {
+		response.Type = t
+	} else {
+		response.Type = "agent"
+	}
+	
+	// 获取 LLM 配置
+	llmConfigID := ""
+	if id, ok := agentModel.Config["llm_config_id"].(string); ok {
+		llmConfigID = id
+	}
+	
+	if llmConfigID != "" {
+		llmConfig, err := h.llmService.GetConfig(llmConfigID)
+		if err == nil {
+			// 将 Parameters JSONB 转换为 Options map
+			options := make(map[string]interface{})
+			if llmConfig.Parameters != nil {
+				for k, v := range llmConfig.Parameters {
+					options[k] = v
+				}
+			}
+			
+			response.LLMConfig = &llm.ClientConfig{
+				Provider: llmConfig.Provider,
+				Model:    llmConfig.Model,
+				APIKey:   llmConfig.APIKey,
+				BaseURL:  llmConfig.BaseURL,
+				Options:  options,
+			}
+		}
+	}
+	
+	c.JSON(http.StatusOK, gin.H{"data": response})
+}
+
+// TestChatRequest 测试对话请求
+type TestChatRequest struct {
+	Message      string `json:"message" binding:"required"`
+	LLMConfigID  string `json:"llm_config_id" binding:"required"`
+	SystemPrompt string `json:"system_prompt"`
+}
+
+// TestChat 测试对话（不需要启动 Agent）
+func (h *AgentHandler) TestChat(c *gin.Context) {
+	var req TestChatRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	
+	// 创建 LLM 客户端
+	llmClient, err := h.llmService.CreateClientFromConfig(req.LLMConfigID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create LLM client: " + err.Error()})
+		return
+	}
+	
+	// 构建消息
+	messages := []llm.Message{}
+	if req.SystemPrompt != "" {
+		messages = append(messages, llm.Message{
+			Role:    "system",
+			Content: req.SystemPrompt,
+		})
+	}
+	messages = append(messages, llm.Message{
+		Role:    "user",
+		Content: req.Message,
+	})
+	
+	// 调用 LLM
+	response, err := llmClient.Chat(context.Background(), messages, &llm.Options{})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "LLM call failed: " + err.Error()})
+		return
+	}
+	
+	c.JSON(http.StatusOK, gin.H{
+		"message": response.Message.Content,
+	})
+}
+
+// ExportAgents 导出所有 Agent
+func (h *AgentHandler) ExportAgents(c *gin.Context) {
+	agents, err := h.agentService.ListAgents()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	exportData := make([]map[string]interface{}, len(agents))
+	for i, ag := range agents {
+		exportData[i] = map[string]interface{}{
+			"name":        ag.Name,
+			"description": ag.Description,
+			"config":      ag.Config,
+		}
+	}
+
+	c.Header("Content-Disposition", "attachment; filename=agents.json")
+	c.JSON(http.StatusOK, gin.H{
+		"version": "1.0",
+		"type":    "agents",
+		"data":    exportData,
+	})
+}
+
+// ImportAgents 导入 Agent
+func (h *AgentHandler) ImportAgents(c *gin.Context) {
+	var req struct {
+		Version string                   `json:"version"`
+		Type    string                   `json:"type"`
+		Data    []map[string]interface{} `json:"data"`
+	}
+
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if req.Type != "agents" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid import type, expected 'agents'"})
+		return
+	}
+
+	imported := 0
+	skipped := 0
+	errors := []string{}
+
+	for _, item := range req.Data {
+		name, _ := item["name"].(string)
+		description, _ := item["description"].(string)
+
+		if name == "" {
+			skipped++
+			continue
+		}
+
+		// 转换 config
+		var config models.JSONB
+		if cfg, ok := item["config"].(map[string]interface{}); ok {
+			config = models.JSONB(cfg)
+		}
+
+		agent := models.Agent{
+			ID:          uuid.New().String(),
+			Name:        name,
+			Description: description,
+			Status:      "stopped",
+			Config:      config,
+		}
+
+		if err := h.agentService.CreateAgent(&agent); err != nil {
+			errors = append(errors, name+": "+err.Error())
+			continue
+		}
+		imported++
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"imported": imported,
+		"skipped":  skipped,
+		"errors":   errors,
+	})
+}
+
+// ExtractCapabilitiesRequest 提取能力请求
+type ExtractCapabilitiesRequest struct {
+	SystemPrompt string `json:"system_prompt" binding:"required"`
+}
+
+// ExtractedCapability 提取的能力
+type ExtractedCapability struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+// GetSystemAgentStatus 获取系统 Agent 状态
+func (h *AgentHandler) GetSystemAgentStatus(c *gin.Context) {
+	systemType := c.Query("type")
+	if systemType == "" {
+		systemType = models.SystemAgentTypeCapabilityExtractor
+	}
+
+	// 查找系统 Agent
+	var systemAgentID string
+	switch systemType {
+	case models.SystemAgentTypeCapabilityExtractor:
+		systemAgentID = models.SystemAgentIDCapabilityExtractor
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Unknown system agent type"})
+		return
+	}
+
+	agent, err := h.agentService.GetAgent(systemAgentID)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{
+			"error":   "System agent not found",
+			"ready":   false,
+			"message": "系统 Agent 未初始化，请联系管理员",
+		})
+		return
+	}
+
+	// 检查是否配置了 LLM
+	llmConfigID := ""
+	if agent.Config != nil {
+		if id, ok := agent.Config["llm_config_id"].(string); ok {
+			llmConfigID = id
+		}
+	}
+
+	ready := agent.Status == "running" && llmConfigID != ""
+	message := ""
+	if !ready {
+		if llmConfigID == "" {
+			message = "请先为「" + agent.Name + "」配置 LLM"
+		} else if agent.Status != "running" {
+			message = "请先上线「" + agent.Name + "」"
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"id":            agent.ID,
+		"name":          agent.Name,
+		"description":   agent.Description,
+		"status":        agent.Status,
+		"llm_config_id": llmConfigID,
+		"ready":         ready,
+		"message":       message,
+		"is_system":     agent.IsSystem,
+		"system_type":   agent.SystemType,
+	})
+}
+
+// ResetSystemAgentConfig 恢复系统 Agent 默认配置
+func (h *AgentHandler) ResetSystemAgentConfig(c *gin.Context) {
+	var req struct {
+		SystemType string `json:"system_type" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	// 根据 system_type 获取 agent ID
+	var systemAgentID string
+	switch req.SystemType {
+	case models.SystemAgentTypeCapabilityExtractor:
+		systemAgentID = models.SystemAgentIDCapabilityExtractor
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Unknown system agent type"})
+		return
+	}
+
+	// 获取默认配置
+	name, description, defaultConfig, ok := models.GetSystemAgentDefault(systemAgentID)
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Default config not found for system agent"})
+		return
+	}
+
+	// 获取当前 Agent
+	agent, err := h.agentService.GetAgent(systemAgentID)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "System agent not found"})
+		return
+	}
+
+	// 如果 Agent 正在运行，需要先停止
+	if agent.Status == "running" {
+		c.JSON(http.StatusConflict, gin.H{
+			"error":   "请先下线系统 Agent 后再恢复默认配置",
+			"message": "System agent must be stopped before resetting config",
+		})
+		return
+	}
+
+	// 保留 LLM 配置，只恢复系统提示词等默认配置
+	if agent.Config == nil {
+		agent.Config = models.JSONB{}
+	}
+	
+	// 复制默认配置，但保留 llm_config_id
+	llmConfigID := agent.Config["llm_config_id"]
+	agent.Config = defaultConfig
+	if llmConfigID != nil {
+		agent.Config["llm_config_id"] = llmConfigID
+	}
+	agent.Name = name
+	agent.Description = description
+
+	// 更新数据库
+	if err := h.agentService.UpdateAgent(agent); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update agent: " + err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "系统 Agent 配置已恢复默认",
+		"agent":   agent,
+	})
+}
+
+// ExtractCapabilities 从系统提示词中提取 Agent 能力（通过调用已上线的系统 Agent）
+func (h *AgentHandler) ExtractCapabilities(c *gin.Context) {
+	var req ExtractCapabilitiesRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	// 获取能力提取系统 Agent
+	systemAgent, err := h.agentService.GetAgent(models.SystemAgentIDCapabilityExtractor)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error":   "系统 Agent 未初始化",
+			"code":    "SYSTEM_AGENT_NOT_FOUND",
+			"message": "请联系管理员初始化系统 Agent",
+		})
+		return
+	}
+
+	// 检查系统 Agent 是否配置了 LLM
+	llmConfigID := ""
+	if systemAgent.Config != nil {
+		if id, ok := systemAgent.Config["llm_config_id"].(string); ok {
+			llmConfigID = id
+		}
+	}
+	if llmConfigID == "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error":   "系统 Agent 未配置 LLM",
+			"code":    "SYSTEM_AGENT_NO_LLM",
+			"message": "请先为「" + systemAgent.Name + "」配置 LLM",
+			"agent_id": systemAgent.ID,
+		})
+		return
+	}
+
+	// 检查系统 Agent 是否上线
+	if systemAgent.Status != "running" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error":    "系统 Agent 未上线",
+			"code":     "SYSTEM_AGENT_NOT_RUNNING",
+			"message":  "请先上线「" + systemAgent.Name + "」",
+			"agent_id": systemAgent.ID,
+		})
+		return
+	}
+
+	// 从 registry 获取 Agent 端点
+	agentCard, err := h.registryService.GetAgent(models.SystemAgentIDCapabilityExtractor)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error":   "无法获取系统 Agent 端点",
+			"code":    "SYSTEM_AGENT_ENDPOINT_ERROR",
+			"message": "系统 Agent 可能未正确注册，请尝试重新上线",
+		})
+		return
+	}
+
+	// 构建请求到 Agent 服务
+	agentReqBody := map[string]interface{}{
+		"message": "以下是需要分析的系统提示词：\n\n" + req.SystemPrompt,
+	}
+	reqBytes, _ := json.Marshal(agentReqBody)
+
+	// 调用 Agent 服务的 chat 接口
+	log.Printf("[ExtractCapabilities] AgentCard.Endpoint: %s", agentCard.Endpoint)
+	agentURL := fmt.Sprintf("%s/api/chat", agentCard.Endpoint)
+	log.Printf("[ExtractCapabilities] Final request URL: %s", agentURL)
+	
+	httpReq, err := http.NewRequestWithContext(c.Request.Context(), "POST", agentURL, bytes.NewReader(reqBytes))
+	if err != nil {
+		log.Printf("[ExtractCapabilities] Failed to create request: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create request: " + err.Error()})
+		return
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := h.httpClient.Do(httpReq)
+	if err != nil {
+		log.Printf("[ExtractCapabilities] Failed to call agent: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to call agent: " + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		log.Printf("[ExtractCapabilities] Failed to read response: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read response: " + err.Error()})
+		return
+	}
+
+	log.Printf("[ExtractCapabilities] Agent response status: %d, body: %s", resp.StatusCode, string(body))
+
+	if resp.StatusCode != http.StatusOK {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error":   "Agent 返回错误",
+			"code":    "AGENT_ERROR",
+			"message": string(body),
+		})
+		return
+	}
+
+	// 解析 Agent 响应
+	var agentResp struct {
+		Response string `json:"response"`
+		Error    string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &agentResp); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to parse agent response: " + err.Error()})
+		return
+	}
+
+	if agentResp.Error != "" {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Agent error: " + agentResp.Error})
+		return
+	}
+
+	// 解析 Agent 返回的 JSON（能力列表）
+	var extractedCapabilities []ExtractedCapability
+	content := agentResp.Response
+
+	// 尝试提取 JSON 部分（处理可能的 markdown 代码块）
+	jsonContent := extractJSON(content)
+
+	if err := json.Unmarshal([]byte(jsonContent), &extractedCapabilities); err != nil {
+		// 如果解析失败，返回空数组
+		c.JSON(http.StatusOK, gin.H{
+			"capabilities": []ExtractedCapability{},
+			"raw_response": content,
+			"warning":      "无法解析能力列表，请手动添加",
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"capabilities": extractedCapabilities,
+	})
+}
+
+// extractJSON 从文本中提取 JSON 内容
+func extractJSON(content string) string {
+	// 去除首尾空白
+	content = strings.TrimSpace(content)
+
+	// 尝试去除 markdown 代码块
+	if strings.HasPrefix(content, "```json") {
+		content = strings.TrimPrefix(content, "```json")
+		if idx := strings.LastIndex(content, "```"); idx != -1 {
+			content = content[:idx]
+		}
+	} else if strings.HasPrefix(content, "```") {
+		content = strings.TrimPrefix(content, "```")
+		if idx := strings.LastIndex(content, "```"); idx != -1 {
+			content = content[:idx]
+		}
+	}
+
+	// 尝试找到 JSON 数组
+	start := strings.Index(content, "[")
+	end := strings.LastIndex(content, "]")
+	if start != -1 && end != -1 && end > start {
+		content = content[start : end+1]
+	}
+
+	return strings.TrimSpace(content)
+}
+
+// GetModelCapabilities 获取基于模型的预定义能力（不需要调用 LLM）
+func (h *AgentHandler) GetModelCapabilities(c *gin.Context) {
+	llmConfigID := c.Query("llm_config_id")
+	if llmConfigID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "llm_config_id is required"})
+		return
+	}
+
+	// 获取 LLM 配置
+	config, err := h.llmService.GetConfig(llmConfigID)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "LLM config not found"})
+		return
+	}
+
+	// 从预定义能力列表中获取该模型支持的能力
+	caps := capabilities.GetCapabilitiesByModel(config.Provider, config.Model)
+
+	// 转换为 Agent 能力格式
+	agentCaps := make([]ExtractedCapability, 0, len(caps))
+	for _, cap := range caps {
+		agentCaps = append(agentCaps, ExtractedCapability{
+			Name:        cap.Name,
+			Description: cap.Description,
+		})
+	}
+
+	// 生成能力概述
+	description := capabilities.GenerateAgentCapabilityDescription(config.Provider, config.Model)
+
+	c.JSON(http.StatusOK, gin.H{
+		"capabilities":        agentCaps,
+		"description":         description,
+		"source":              "predefined", // 标识来源是预定义的
+		"provider":            config.Provider,
+		"model":               config.Model,
+		"detailed_capabilities": caps, // 返回详细的能力定义（包含参数、示例等）
+	})
+}
+
+// GetAgentCapabilitiesRequest 获取 Agent 能力请求
+type GetAgentCapabilitiesRequest struct {
+	LLMConfigID      string `json:"llm_config_id"`                 // LLM 配置 ID（用于获取模型能力）
+	SystemPrompt     string `json:"system_prompt,omitempty"`       // 系统提示词（用于提取自定义能力）
+	ExtractLLMID     string `json:"extract_llm_id,omitempty"`      // 用于提取能力的 LLM 配置 ID
+	IncludePredefined bool  `json:"include_predefined"`            // 是否包含预定义能力
+	IncludeCustom    bool   `json:"include_custom"`                // 是否提取自定义能力
+}
+
+// GetAgentCapabilitiesCombined 综合获取 Agent 能力
+// 可以同时获取：1. 基于模型的预定义能力 2. 基于提示词的自定义能力
+func (h *AgentHandler) GetAgentCapabilitiesCombined(c *gin.Context) {
+	var req GetAgentCapabilitiesRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	result := gin.H{}
+	var allCapabilities []ExtractedCapability
+
+	// 1. 获取预定义能力
+	if req.IncludePredefined && req.LLMConfigID != "" {
+		config, err := h.llmService.GetConfig(req.LLMConfigID)
+		if err == nil {
+			caps := capabilities.GetCapabilitiesByModel(config.Provider, config.Model)
+			predefinedCaps := make([]ExtractedCapability, 0, len(caps))
+			for _, cap := range caps {
+				predefinedCaps = append(predefinedCaps, ExtractedCapability{
+					Name:        cap.Name,
+					Description: cap.Description,
+				})
+			}
+			result["predefined_capabilities"] = predefinedCaps
+			result["predefined_description"] = capabilities.GenerateAgentCapabilityDescription(config.Provider, config.Model)
+			allCapabilities = append(allCapabilities, predefinedCaps...)
+		}
+	}
+
+	// 2. 提取自定义能力（需要指定用于提取的 LLM）
+	if req.IncludeCustom && req.SystemPrompt != "" && req.ExtractLLMID != "" {
+		llmClient, err := h.llmService.CreateClientFromConfig(req.ExtractLLMID)
+		if err == nil {
+			extractPrompt := `你是一个 AI 助手，擅长分析文本并提取结构化信息。
+
+请分析以下 Agent 系统提示词，提取该 Agent 具备的**业务能力**（不是技术能力）。
+注意：只提取与业务相关的能力，不要包含"对话"、"理解"等通用能力。
+
+每个能力应该包含：
+- name: 能力名称（简洁，2-6个字）
+- description: 能力描述（一句话说明这个能力做什么）
+
+请以 JSON 数组格式返回，例如：
+[
+  {"name": "代码审查", "description": "审查代码质量并提供改进建议"},
+  {"name": "需求分析", "description": "分析用户需求并转化为技术方案"}
+]
+
+如果无法识别出明确的业务能力，返回空数组 []
+
+只返回 JSON 数组，不要有其他文字。
+
+---
+以下是需要分析的系统提示词：
+
+` + req.SystemPrompt
+
+			messages := []llm.Message{
+				{Role: "user", Content: extractPrompt},
+			}
+
+			response, err := llmClient.Chat(context.Background(), messages, &llm.Options{})
+			if err == nil {
+				var customCaps []ExtractedCapability
+				jsonContent := extractJSON(response.Message.Content)
+				if json.Unmarshal([]byte(jsonContent), &customCaps) == nil {
+					result["custom_capabilities"] = customCaps
+					allCapabilities = append(allCapabilities, customCaps...)
+				}
+			}
+		}
+	}
+
+	result["all_capabilities"] = allCapabilities
+	c.JSON(http.StatusOK, result)
+}

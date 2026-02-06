@@ -1,0 +1,23 @@
+# Traefik 静态配置
+api:
+  dashboard: true
+  insecure: true  # 开发环境允许非安全访问 dashboard
+
+entryPoints:
+  web:
+    address: ":80"
+  websecure:
+    address: ":443"
+
+providers:
+  # File Provider - 监听配置文件变化，实时更新路由
+  file:
+    directory: "/etc/traefik/dynamic"
+    watch: true  # 监听文件变化，Agent 注册/注销时自动更新
+
+log:
+  level: INFO
+  format: common
+
+accessLog:
+  format: common

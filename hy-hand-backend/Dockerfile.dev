@@ -1,0 +1,17 @@
+# 开发模式 Dockerfile - 支持热更新
+# 代码、go mod cache、go bin 都通过 volume 挂载
+FROM golang:1.25-alpine
+
+# 安装必要工具
+RUN apk add --no-cache git
+
+# 设置 Go 代理
+ENV GOPROXY=https://goproxy.cn,https://goproxy.io,direct
+
+WORKDIR /app
+
+EXPOSE 8080
+EXPOSE 9001-9010
+
+# 启动脚本：检查 air 是否存在，不存在则安装，然后启动
+CMD ["sh", "-c", "which air || go install github.com/air-verse/air@latest && air -c .air.toml"]

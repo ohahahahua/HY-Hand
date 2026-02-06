@@ -1,0 +1,157 @@
+version: '3.8'
+
+# 开发模式配置
+# 启动命令: docker-compose -f docker-compose.dev.yml up
+# 特点:
+#   - 代码目录挂载，支持热更新
+#   - Traefik 入口 8081 端口
+#   - 前端 Vite HMR
+#   - 后端 Air 热重载
+#   - Agent 独立容器运行
+
+services:
+  # Traefik 反向代理（开发模式）
+  traefik:
+    image: traefik:v3.0
+    container_name: hy-hand-traefik-dev
+    command:
+      - "--api.dashboard=true"
+      - "--api.insecure=true"
+      - "--entrypoints.web.address=:8081"
+      # File Provider - 监听配置文件变化，实时更新路由
+      # 包括静态路由（API、前端）和动态 Agent 路由
+      - "--providers.file.directory=/etc/traefik/dynamic"
+      - "--providers.file.watch=true"
+      # 禁用 Docker Provider（Windows 上有兼容性问题）
+      # - "--providers.docker=true"
+      # - "--providers.docker.exposedbydefault=false"
+      # - "--providers.docker.network=hy-hand_hy-hand-dev"
+      - "--log.level=DEBUG"
+    ports:
+      - "8081:8081"    # HTTP 入口（开发模式）
+      - "8090:8080"    # Traefik Dashboard
+    environment:
+      # 清除代理，内部转发不需要走代理
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      NO_PROXY: "*"
+    volumes:
+      - ./traefik/dynamic-dev:/etc/traefik/dynamic
+    networks:
+      - hy-hand-dev
+    restart: unless-stopped
+
+  # PostgreSQL 数据库
+  postgres:
+    image: postgres:15
+    container_name: hy-hand-postgres-dev
+    environment:
+      POSTGRES_DB: hy_hand
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5433:5432"  # 使用 5433 避免与本地 PostgreSQL 冲突
+    volumes:
+      - postgres_dev_data:/var/lib/postgresql/data
+    networks:
+      - hy-hand-dev
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # 后端 API Server（热更新模式）
+  api:
+    build:
+      context: ./hy-hand-backend
+      dockerfile: Dockerfile.dev
+    container_name: hy-hand-api-dev
+    # 不对外暴露端口，通过 Traefik 8081 转发
+    environment:
+      GEMINI_MOCK_ENABLED: "true"
+      GEMINI_MOCK_URL: "http://gemini-mock:8090/v1beta"
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: hy_hand
+      API_PORT: 8080
+      TRAEFIK_ENABLED: "true"
+      TRAEFIK_CONFIG_PATH: "/etc/traefik/dynamic/agents.json"
+      GIN_MODE: debug
+      # Docker 容器管理配置
+      AGENT_RUN_MODE: container  # 使用容器模式运行 Agent
+      DOCKER_NETWORK: hy-hand_hy-hand-dev  # docker-compose 会自动加项目名前缀
+      AGENT_IMAGE: hy-hand-agent:latest
+      REGISTRY_URL: http://api:8080/api
+      COMPOSE_PROJECT_NAME: hy-hand  # 用于动态容器的项目标签
+      # Agent 对外暴露的 URL 前缀（用于注册和外部访问）
+      AGENT_EXTERNAL_URL_BASE: http://192.168.1.3:8081
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - hy-hand-dev
+    volumes:
+      - ./hy-hand-backend:/app                        # 挂载后端代码
+      - ./traefik/dynamic-dev:/etc/traefik/dynamic    # Traefik 配置目录（开发）
+      - go_mod_cache:/go/pkg/mod                      # Go 模块缓存
+      - go_bin_cache:/go/bin                          # Go 二进制缓存（air 等工具）
+      - /var/run/docker.sock:/var/run/docker.sock     # Docker Socket（用于管理 Agent 容器）
+    working_dir: /app
+
+  # 前端（Vite 开发服务器）
+  frontend:
+    build:
+      context: ./hy-hand-frontend
+      dockerfile: Dockerfile.dev
+    container_name: hy-hand-frontend-dev
+    # 不对外暴露端口，通过 Traefik 8081 转发
+    environment:
+      VITE_API_URL: http://localhost:8081/api
+    networks:
+      - hy-hand-dev
+    volumes:
+      - ./hy-hand-frontend:/app           # 挂载前端代码
+      - frontend_node_modules:/app/node_modules  # 容器内 node_modules（Linux 版本）
+    working_dir: /app
+
+  # Agent 基础镜像（用于动态创建 Agent 容器）
+  # 注意：这个服务不会启动，只用于构建镜像
+  agent-base:
+    build:
+      context: ./hy-hand-backend
+      dockerfile: Dockerfile.agent
+    image: hy-hand-agent:latest
+    profiles:
+      - build  # 只在构建时使用
+
+  # Gemini Mock 服务（可选，用于开发测试）
+  # 启动命令: docker-compose -f docker-compose.dev.yml --profile mock up
+  gemini-mock:
+    build:
+      context: ./hy-hand-backend
+      dockerfile: Dockerfile.mock
+    container_name: hy-hand-gemini-mock
+    ports:
+      - "8092:8090"  # Mock 服务端口
+    environment:
+      MOCK_PORT: 8090
+      MOCK_DATA_PATH: /app/mock/deep_research_mock.json
+    volumes:
+      - ./hy-hand-backend/internal/llm/mock:/app/mock:ro  # 挂载 Mock 数据
+    networks:
+      - hy-hand-dev
+    profiles:
+      - mock  # 使用 --profile mock 启动
+
+volumes:
+  postgres_dev_data:
+  go_mod_cache:
+  go_bin_cache:
+  frontend_node_modules:
+
+networks:
+  hy-hand-dev:
+    driver: bridge

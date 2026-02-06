@@ -1,0 +1,97 @@
+services:
+  # Traefik 反向代理
+  traefik:
+    image: traefik:v3.0
+    container_name: hy-hand-traefik
+    ports:
+      - "80:80"       # HTTP 入口
+      - "443:443"     # HTTPS
+      - "8090:8080"   # Traefik Dashboard
+    volumes:
+      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./traefik/dynamic:/etc/traefik/dynamic
+    networks:
+      - hy-hand-network
+    restart: unless-stopped
+    depends_on:
+      - api
+      - frontend
+
+  # PostgreSQL 数据库
+  postgres:
+    image: postgres:15
+    container_name: hy-hand-postgres
+    environment:
+      POSTGRES_DB: hy_hand
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./hy-hand-backend/scripts/init-db.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - hy-hand-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # 后端 API Server
+  api:
+    build:
+      context: ./hy-hand-backend
+      dockerfile: Dockerfile
+    container_name: hy-hand-api
+    # 不对外暴露端口，通过 Traefik 80 端口访问
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: hy_hand
+      API_PORT: 8080
+      TRAEFIK_ENABLED: "true"
+      TRAEFIK_CONFIG_PATH: "/etc/traefik/dynamic/agents.json"
+      # Docker 容器管理配置
+      AGENT_RUN_MODE: container
+      DOCKER_NETWORK: hy-hand_hy-hand-network  # docker-compose 会自动加项目名前缀
+      AGENT_IMAGE: hy-hand-agent:latest
+      REGISTRY_URL: http://api:8080/api
+      COMPOSE_PROJECT_NAME: hy-hand  # 让动态创建的 Agent 容器属于同一项目
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - hy-hand-network
+    volumes:
+      - ./traefik/dynamic:/etc/traefik/dynamic
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+
+  # 前端
+  frontend:
+    build:
+      context: ./hy-hand-frontend
+      dockerfile: Dockerfile
+    container_name: hy-hand-frontend
+    # 不对外暴露端口，通过 Traefik 80 端口访问
+    networks:
+      - hy-hand-network
+    restart: unless-stopped
+
+  # Agent 基础镜像（用于动态创建 Agent 容器）
+  agent-base:
+    build:
+      context: ./hy-hand-backend
+      dockerfile: Dockerfile.agent
+    image: hy-hand-agent:latest
+    profiles:
+      - build  # 只在构建时使用
+
+volumes:
+  postgres_data:
+
+networks:
+  hy-hand-network:
+    driver: bridge
