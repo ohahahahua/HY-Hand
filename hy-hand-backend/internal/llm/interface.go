@@ -2,17 +2,41 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 )
 
 // Message LLM 消息
 type Message struct {
-	Role    string `json:"role"`    // "system", "user", "assistant"
-	Content string `json:"content"`
+	Role       string     `json:"role"`                  // "system", "user", "assistant", "tool"
+	Content    string     `json:"content"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`  // assistant 消息中的工具调用
+	ToolCallID string     `json:"tool_call_id,omitempty"` // tool 消息中的工具调用 ID
+	Name       string     `json:"name,omitempty"`         // tool 消息中的工具名称
+}
+
+// Tool 工具定义
+type Tool struct {
+	Name        string                 `json:"name"`
+	Description string                 `json:"description"`
+	Parameters  map[string]interface{} `json:"parameters"` // JSON Schema
+}
+
+// ToolCall 工具调用
+type ToolCall struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"` // JSON string
+}
+
+// ParseArguments 解析工具调用参数
+func (tc *ToolCall) ParseArguments(v interface{}) error {
+	return json.Unmarshal([]byte(tc.Arguments), v)
 }
 
 // Response LLM 响应
 type Response struct {
 	Message         Message
+	ToolCalls       []ToolCall  // 工具调用（如果有）
 	ThinkingProcess string      // 思考过程（如果支持）
 	TokenUsage      TokenUsage
 	Cost            float64
@@ -38,6 +62,17 @@ type Client interface {
 	
 	// GetProvider 获取提供商名称
 	GetProvider() string
+}
+
+// ToolCapableClient 支持工具调用的 LLM 客户端接口
+type ToolCapableClient interface {
+	Client
+	
+	// ChatWithTools 带工具的聊天
+	ChatWithTools(ctx context.Context, messages []Message, tools []Tool, options *Options) (*Response, error)
+	
+	// SupportsTools 是否支持工具调用
+	SupportsTools() bool
 }
 
 // Options 调用选项

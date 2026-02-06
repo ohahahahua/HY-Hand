@@ -136,38 +136,30 @@
                   <el-icon style="margin-left: 4px; cursor: help;"><QuestionFilled /></el-icon>
                 </el-tooltip>
               </div>
-              <div class="callable-agents-grid" v-if="availableAgents.length > 0">
-                <div
-                  v-for="ag in availableAgents"
-                  :key="ag.id"
-                  class="agent-card"
-                  :class="{ selected: isCallableAgent(ag.id), disabled: ag.status !== 'running' }"
-                  @click="toggleCallableAgent(ag)"
-                >
-                  <div class="agent-icon">
-                    <el-icon><UserFilled /></el-icon>
-                  </div>
-                  <div class="agent-info">
-                    <div class="agent-card-name">{{ ag.name }}</div>
-                    <div class="agent-card-desc">{{ ag.description || '无描述' }}</div>
-                  </div>
-                  <div class="agent-status">
-                    <el-tag v-if="ag.status === 'running'" type="success" size="small">在线</el-tag>
-                    <el-tag v-else type="info" size="small">离线</el-tag>
-                  </div>
-                  <el-icon v-if="isCallableAgent(ag.id)" class="agent-check">
-                    <CircleCheck />
-                  </el-icon>
+              <!-- 已选择的 Agent 摘要 -->
+              <div class="selection-summary" @click="showAgentDialog = true">
+                <div class="summary-content">
+                  <template v-if="callableAgents.length > 0">
+                    <div class="selected-items">
+                      <el-tag 
+                        v-for="ag in callableAgents.slice(0, 3)" 
+                        :key="ag.id" 
+                        size="small"
+                        type="primary"
+                      >
+                        {{ ag.name }}
+                      </el-tag>
+                      <el-tag v-if="callableAgents.length > 3" size="small" type="info">
+                        +{{ callableAgents.length - 3 }}
+                      </el-tag>
+                    </div>
+                  </template>
+                  <span v-else class="empty-text">点击配置可调用的 Agent</span>
                 </div>
-              </div>
-              <el-empty v-else description="没有其他可用的 Agent">
-                <el-button size="small" @click="$router.push('/agents')">
-                  前往创建 Agent
+                <el-button type="primary" link>
+                  <el-icon><Setting /></el-icon>
+                  配置
                 </el-button>
-              </el-empty>
-              <div class="form-tip" v-if="callableAgents.length > 0" style="margin-top: 12px;">
-                <el-icon><InfoFilled /></el-icon>
-                已选择 {{ callableAgents.length }} 个 Agent。LLM 会根据需要自动决定是否调用这些 Agent。
               </div>
             </div>
 
@@ -180,31 +172,31 @@
                   {{ selectedTools.length }} 个工具
                 </el-tag>
               </div>
-              <div class="tools-grid" v-if="mcpServers.length > 0">
-                <div
-                  v-for="server in mcpServers"
-                  :key="server.id"
-                  class="tool-card"
-                  :class="{ selected: selectedTools.includes(server.id) }"
-                  @click="toggleTool(server.id)"
-                >
-                  <div class="tool-icon">
-                    <el-icon><Connection /></el-icon>
-                  </div>
-                  <div class="tool-info">
-                    <div class="tool-name">{{ server.name }}</div>
-                    <div class="tool-desc">{{ server.description || '无描述' }}</div>
-                  </div>
-                  <el-icon v-if="selectedTools.includes(server.id)" class="tool-check">
-                    <CircleCheck />
-                  </el-icon>
+              <!-- 已选择的工具摘要 -->
+              <div class="selection-summary" @click="showToolDialog = true">
+                <div class="summary-content">
+                  <template v-if="selectedTools.length > 0">
+                    <div class="selected-items">
+                      <el-tag 
+                        v-for="toolId in selectedTools.slice(0, 3)" 
+                        :key="toolId" 
+                        size="small"
+                        type="success"
+                      >
+                        {{ getToolName(toolId) }}
+                      </el-tag>
+                      <el-tag v-if="selectedTools.length > 3" size="small" type="info">
+                        +{{ selectedTools.length - 3 }}
+                      </el-tag>
+                    </div>
+                  </template>
+                  <span v-else class="empty-text">点击配置工具绑定</span>
                 </div>
-              </div>
-              <el-empty v-else description="暂无可用工具">
-                <el-button size="small" @click="$router.push('/mcp')">
-                  前往 MCP 管理
+                <el-button type="primary" link>
+                  <el-icon><Setting /></el-icon>
+                  配置
                 </el-button>
-              </el-empty>
+              </div>
             </div>
 
             <!-- Agent 能力 -->
@@ -215,91 +207,32 @@
                 <el-tag size="small" type="info" style="margin-left: 8px">
                   {{ capabilities.length }} 个能力
                 </el-tag>
-                <div style="margin-left: auto; display: flex; gap: 8px;">
-                  <el-dropdown trigger="click" @command="handleCapabilityCommand">
-                    <el-button 
-                      type="success" 
-                      link 
-                      :loading="extractingCapabilities"
-                      :disabled="!config.llm_config_id"
-                    >
-                      <el-icon><MagicStick /></el-icon>
-                      自动获取
-                      <el-icon class="el-icon--right"><ArrowDown /></el-icon>
-                    </el-button>
-                    <template #dropdown>
-                      <el-dropdown-menu>
-                        <el-dropdown-item command="model" :disabled="!config.llm_config_id">
-                          <el-icon><Cpu /></el-icon>
-                          获取模型能力
-                          <span class="dropdown-hint">（预定义，无需调用 LLM）</span>
-                        </el-dropdown-item>
-                        <el-dropdown-item 
-                          command="prompt" 
-                          :disabled="!config.system_prompt"
-                          divided
-                        >
-                          <el-icon><Document /></el-icon>
-                          从提示词提取
-                          <span class="dropdown-hint">（需要选择分析用 LLM）</span>
-                        </el-dropdown-item>
-                      </el-dropdown-menu>
-                    </template>
-                  </el-dropdown>
-                  <el-button 
-                    type="primary" 
-                    link 
-                    @click="showAddCapabilityDialog"
-                  >
-                    <el-icon><Plus /></el-icon>
-                    添加能力
-                  </el-button>
-                </div>
               </div>
-              <div class="capabilities-list" v-if="capabilities.length > 0">
-                <div 
-                  v-for="(cap, index) in capabilities" 
-                  :key="index" 
-                  class="capability-card"
-                >
-                  <div class="capability-info">
-                    <div class="capability-name">
-                      {{ cap.name }}
-                      <el-tag v-if="cap.source === 'predefined'" type="info" size="small">模型能力</el-tag>
-                      <el-tag v-else-if="cap.source === 'extracted'" type="success" size="small">提取</el-tag>
+              <!-- 已配置的能力摘要 -->
+              <div class="selection-summary" @click="showCapabilityDialog = true">
+                <div class="summary-content">
+                  <template v-if="capabilities.length > 0">
+                    <div class="selected-items">
+                      <el-tag 
+                        v-for="(cap, index) in capabilities.slice(0, 3)" 
+                        :key="index" 
+                        size="small"
+                        :type="cap.source === 'predefined' ? 'info' : cap.source === 'extracted' ? 'success' : 'warning'"
+                      >
+                        {{ cap.name }}
+                      </el-tag>
+                      <el-tag v-if="capabilities.length > 3" size="small" type="info">
+                        +{{ capabilities.length - 3 }}
+                      </el-tag>
                     </div>
-                    <div class="capability-desc">{{ cap.description || '无描述' }}</div>
-                  </div>
-                  <div class="capability-actions">
-                    <el-button text type="primary" @click="editCapability(index)">
-                      <el-icon><Edit /></el-icon>
-                    </el-button>
-                    <el-button text type="danger" @click="removeCapability(index)">
-                      <el-icon><Delete /></el-icon>
-                    </el-button>
-                  </div>
+                  </template>
+                  <span v-else class="empty-text">点击配置 Agent 能力</span>
                 </div>
+                <el-button type="primary" link>
+                  <el-icon><Setting /></el-icon>
+                  配置
+                </el-button>
               </div>
-              <el-empty v-else description="暂无能力配置">
-                <div class="empty-actions">
-                  <el-button 
-                    size="small" 
-                    type="success" 
-                    @click="getModelCapabilities"
-                    :loading="extractingCapabilities"
-                    :disabled="!config.llm_config_id"
-                  >
-                    <el-icon><Cpu /></el-icon>
-                    获取模型能力
-                  </el-button>
-                  <el-button size="small" type="primary" @click="showAddCapabilityDialog">
-                    手动添加
-                  </el-button>
-                </div>
-                <div class="empty-tip">
-                  模型能力来自预定义列表，无需调用 LLM
-                </div>
-              </el-empty>
             </div>
           </div>
         </el-scrollbar>
@@ -423,6 +356,186 @@
     </template>
   </el-dialog>
 
+  <!-- 可调用 Agent 配置对话框 -->
+  <el-dialog
+    v-model="showAgentDialog"
+    title="配置可调用的 Agent（A2A）"
+    width="650px"
+  >
+    <div class="dialog-tip">
+      <el-icon><InfoFilled /></el-icon>
+      通过 A2A 协议，当前 Agent 可以调用选中的其他 Agent 来协作完成任务
+    </div>
+    <div class="dialog-grid" v-if="availableAgents.length > 0">
+      <div
+        v-for="ag in availableAgents"
+        :key="ag.id"
+        class="dialog-card"
+        :class="{ selected: isCallableAgent(ag.id), disabled: ag.status !== 'running' }"
+        @click="toggleCallableAgent(ag)"
+      >
+        <div class="dialog-card-icon">
+          <el-icon><UserFilled /></el-icon>
+        </div>
+        <div class="dialog-card-info">
+          <div class="dialog-card-name">{{ ag.name }}</div>
+          <div class="dialog-card-desc">{{ ag.description || '无描述' }}</div>
+        </div>
+        <div class="dialog-card-status">
+          <el-tag v-if="ag.status === 'running'" type="success" size="small">在线</el-tag>
+          <el-tag v-else type="info" size="small">离线</el-tag>
+        </div>
+        <el-icon v-if="isCallableAgent(ag.id)" class="dialog-card-check">
+          <CircleCheck />
+        </el-icon>
+      </div>
+    </div>
+    <el-empty v-else description="没有其他可用的 Agent">
+      <el-button size="small" @click="$router.push('/agents'); showAgentDialog = false">
+        前往创建 Agent
+      </el-button>
+    </el-empty>
+    <template #footer>
+      <span class="dialog-footer-info">已选择 {{ callableAgents.length }} 个</span>
+      <el-button @click="showAgentDialog = false">关闭</el-button>
+    </template>
+  </el-dialog>
+
+  <!-- 工具绑定配置对话框 -->
+  <el-dialog
+    v-model="showToolDialog"
+    title="配置工具绑定"
+    width="650px"
+  >
+    <div class="dialog-tip">
+      <el-icon><InfoFilled /></el-icon>
+      选择要绑定到此 Agent 的 MCP 工具
+    </div>
+    <div class="dialog-grid" v-if="mcpServers.length > 0">
+      <div
+        v-for="server in mcpServers"
+        :key="server.id"
+        class="dialog-card"
+        :class="{ selected: selectedTools.includes(server.id) }"
+        @click="toggleTool(server.id)"
+      >
+        <div class="dialog-card-icon tool">
+          <el-icon><Connection /></el-icon>
+        </div>
+        <div class="dialog-card-info">
+          <div class="dialog-card-name">{{ server.name }}</div>
+          <div class="dialog-card-desc">{{ server.description || '无描述' }}</div>
+        </div>
+        <el-icon v-if="selectedTools.includes(server.id)" class="dialog-card-check">
+          <CircleCheck />
+        </el-icon>
+      </div>
+    </div>
+    <el-empty v-else description="暂无可用工具">
+      <el-button size="small" @click="$router.push('/mcp'); showToolDialog = false">
+        前往 MCP 管理
+      </el-button>
+    </el-empty>
+    <template #footer>
+      <span class="dialog-footer-info">已选择 {{ selectedTools.length }} 个</span>
+      <el-button @click="showToolDialog = false">关闭</el-button>
+    </template>
+  </el-dialog>
+
+  <!-- Agent 能力配置对话框 -->
+  <el-dialog
+    v-model="showCapabilityDialog"
+    title="配置 Agent 能力"
+    width="700px"
+  >
+    <div class="capability-dialog-header">
+      <div class="dialog-tip" style="margin-bottom: 0;">
+        <el-icon><InfoFilled /></el-icon>
+        定义 Agent 具备的能力，供其他 Agent 调用时参考
+      </div>
+      <div class="capability-dialog-actions">
+        <el-dropdown trigger="click" @command="handleCapabilityCommand">
+          <el-button 
+            type="success" 
+            size="small"
+            :loading="extractingCapabilities"
+            :disabled="!config.llm_config_id"
+          >
+            <el-icon><MagicStick /></el-icon>
+            自动获取
+            <el-icon class="el-icon--right"><ArrowDown /></el-icon>
+          </el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="model" :disabled="!config.llm_config_id">
+                <el-icon><Cpu /></el-icon>
+                获取模型能力
+              </el-dropdown-item>
+              <el-dropdown-item 
+                command="prompt" 
+                :disabled="!config.system_prompt"
+                divided
+              >
+                <el-icon><Document /></el-icon>
+                从提示词提取
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+        <el-button type="primary" size="small" @click="showAddCapabilityDialog">
+          <el-icon><Plus /></el-icon>
+          添加能力
+        </el-button>
+      </div>
+    </div>
+    <div class="capabilities-list-dialog" v-if="capabilities.length > 0">
+      <div 
+        v-for="(cap, index) in capabilities" 
+        :key="index" 
+        class="capability-card-dialog"
+      >
+        <div class="capability-info">
+          <div class="capability-name">
+            {{ cap.name }}
+            <el-tag v-if="cap.source === 'predefined'" type="info" size="small">模型能力</el-tag>
+            <el-tag v-else-if="cap.source === 'extracted'" type="success" size="small">提取</el-tag>
+          </div>
+          <div class="capability-desc">{{ cap.description || '无描述' }}</div>
+        </div>
+        <div class="capability-actions">
+          <el-button text type="primary" size="small" @click="editCapability(index)">
+            <el-icon><Edit /></el-icon>
+          </el-button>
+          <el-button text type="danger" size="small" @click="removeCapability(index)">
+            <el-icon><Delete /></el-icon>
+          </el-button>
+        </div>
+      </div>
+    </div>
+    <el-empty v-else description="暂无能力配置">
+      <div class="empty-actions">
+        <el-button 
+          size="small" 
+          type="success" 
+          @click="getModelCapabilities"
+          :loading="extractingCapabilities"
+          :disabled="!config.llm_config_id"
+        >
+          <el-icon><Cpu /></el-icon>
+          获取模型能力
+        </el-button>
+        <el-button size="small" type="primary" @click="showAddCapabilityDialog">
+          手动添加
+        </el-button>
+      </div>
+      <div class="empty-tip">模型能力来自预定义列表，无需调用 LLM</div>
+    </el-empty>
+    <template #footer>
+      <span class="dialog-footer-info">共 {{ capabilities.length }} 个能力</span>
+      <el-button @click="showCapabilityDialog = false">关闭</el-button>
+    </template>
+  </el-dialog>
+
   <!-- 从提示词提取能力对话框 -->
   <el-dialog
     v-model="extractDialogVisible"
@@ -541,6 +654,11 @@ const selectedTools = ref<string[]>([])
 // 可调用的 Agent（A2A）
 const availableAgents = ref<Agent[]>([]) // 其他所有 Agent
 const callableAgents = ref<CallableAgentConfig[]>([]) // 当前 Agent 可调用的 Agent
+
+// 配置对话框状态
+const showAgentDialog = ref(false)
+const showToolDialog = ref(false)
+const showCapabilityDialog = ref(false)
 
 // 能力配置
 interface Capability {
@@ -791,6 +909,12 @@ const toggleTool = (toolId: string) => {
   } else {
     selectedTools.value.push(toolId)
   }
+}
+
+// 获取工具名称
+const getToolName = (toolId: string) => {
+  const tool = mcpServers.value.find(t => t.id === toolId)
+  return tool?.name || toolId
 }
 
 // 可调用 Agent 相关
@@ -1056,7 +1180,8 @@ const sendMessage = async () => {
     const response = await agentApi.test(agentId, {
       message: content,
       llm_config_id: config.llm_config_id,
-      system_prompt: config.system_prompt
+      system_prompt: config.system_prompt,
+      callable_agents: callableAgents.value
     })
     
     messages.value.push({
@@ -1668,5 +1793,178 @@ onUnmounted(() => {
 
 .capability-name .el-tag {
   font-size: 10px;
+}
+
+/* 选择摘要样式 */
+.selection-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  background: #f5f7fa;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.selection-summary:hover {
+  border-color: #409eff;
+  background: #f0f7ff;
+}
+
+.summary-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.selected-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.empty-text {
+  color: #909399;
+  font-size: 13px;
+}
+
+/* 配置对话框样式 */
+.dialog-tip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 12px;
+  background: #ecf5ff;
+  border-radius: 6px;
+  font-size: 13px;
+  color: #409eff;
+  margin-bottom: 16px;
+}
+
+.dialog-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 400px;
+  overflow-y: auto;
+}
+
+.dialog-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.dialog-card:hover:not(.disabled) {
+  border-color: #409eff;
+  background: #f5f7fa;
+}
+
+.dialog-card.selected {
+  border-color: #409eff;
+  background: #ecf5ff;
+}
+
+.dialog-card.disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.dialog-card-icon {
+  width: 40px;
+  height: 40px;
+  background: #e8f4ff;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #409eff;
+  font-size: 20px;
+  flex-shrink: 0;
+}
+
+.dialog-card-icon.tool {
+  background: #f0f9eb;
+  color: #67c23a;
+}
+
+.dialog-card-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.dialog-card-name {
+  font-size: 14px;
+  font-weight: 500;
+  color: #303133;
+  margin-bottom: 2px;
+}
+
+.dialog-card-desc {
+  font-size: 12px;
+  color: #909399;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dialog-card-status {
+  flex-shrink: 0;
+}
+
+.dialog-card-check {
+  color: #409eff;
+  font-size: 20px;
+  flex-shrink: 0;
+}
+
+.dialog-footer-info {
+  float: left;
+  line-height: 32px;
+  font-size: 13px;
+  color: #909399;
+}
+
+/* 能力配置对话框 */
+.capability-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+
+.capability-dialog-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.capabilities-list-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 350px;
+  overflow-y: auto;
+}
+
+.capability-card-dialog {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  background: #f5f7fa;
+  border-radius: 8px;
+  border: 1px solid #e4e7ed;
+  transition: all 0.2s;
+}
+
+.capability-card-dialog:hover {
+  border-color: #409eff;
+  background: #f0f7ff;
 }
 </style>

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/a2aproject/a2a-go/a2a"
 	"github.com/a2aproject/a2a-go/a2aclient"
@@ -211,9 +212,19 @@ func (s *A2AServer) GetAgentCard() *a2a.AgentCard {
 
 // A2AClient 封装官方 SDK 的客户端
 type A2AClient struct {
-	client *a2aclient.Client
-	logger logger.Logger
+	client       *a2aclient.Client
+	logger       logger.Logger
+	maxRetries   int           // 最大重试次数
+	retryDelay   time.Duration // 重试间隔
+	retryBackoff float64       // 退避系数
 }
+
+// 默认重试配置
+const (
+	DefaultMaxRetries   = 3
+	DefaultRetryDelay   = 500 * time.Millisecond
+	DefaultRetryBackoff = 2.0
+)
 
 // NewA2AClient 创建 A2A 客户端
 func NewA2AClient(ctx context.Context, agentURL string, log logger.Logger) (*A2AClient, error) {
@@ -229,9 +240,20 @@ func NewA2AClient(ctx context.Context, agentURL string, log logger.Logger) (*A2A
 	}
 
 	return &A2AClient{
-		client: client,
-		logger: log,
+		client:       client,
+		logger:       log,
+		maxRetries:   DefaultMaxRetries,
+		retryDelay:   DefaultRetryDelay,
+		retryBackoff: DefaultRetryBackoff,
 	}, nil
+}
+
+// WithRetry 设置重试配置
+func (c *A2AClient) WithRetry(maxRetries int, retryDelay time.Duration, backoff float64) *A2AClient {
+	c.maxRetries = maxRetries
+	c.retryDelay = retryDelay
+	c.retryBackoff = backoff
+	return c
 }
 
 // NewA2AClientFromCard 从 AgentCard 创建客户端
@@ -242,28 +264,55 @@ func NewA2AClientFromCard(ctx context.Context, card *a2a.AgentCard, log logger.L
 	}
 
 	return &A2AClient{
-		client: client,
-		logger: log,
+		client:       client,
+		logger:       log,
+		maxRetries:   DefaultMaxRetries,
+		retryDelay:   DefaultRetryDelay,
+		retryBackoff: DefaultRetryBackoff,
 	}, nil
 }
 
-// SendMessage 发送消息给远程 Agent
+// SendMessage 发送消息给远程 Agent（带重试）
 func (c *A2AClient) SendMessage(ctx context.Context, message string) (string, error) {
 	c.logger.Info("A2A Client: sending message")
 
 	// 创建消息
 	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: message})
 
-	// 发送消息
-	result, err := c.client.SendMessage(ctx, &a2a.MessageSendParams{
-		Message: msg,
-	})
-	if err != nil {
-		return "", fmt.Errorf("failed to send message: %w", err)
+	var lastErr error
+	currentDelay := c.retryDelay
+
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if attempt > 0 {
+			c.logger.Info("A2A Client: retry attempt %d/%d after %v", attempt, c.maxRetries, currentDelay)
+			
+			// 等待重试间隔
+			select {
+			case <-ctx.Done():
+				return "", fmt.Errorf("context canceled during retry: %w", ctx.Err())
+			case <-time.After(currentDelay):
+			}
+			
+			// 指数退避
+			currentDelay = time.Duration(float64(currentDelay) * c.retryBackoff)
+		}
+
+		// 发送消息
+		result, err := c.client.SendMessage(ctx, &a2a.MessageSendParams{
+			Message: msg,
+		})
+		if err != nil {
+			lastErr = err
+			c.logger.Warn("A2A Client: attempt %d failed: %v", attempt+1, err)
+			continue
+		}
+
+		// 成功，解析响应
+		c.logger.Info("A2A Client: message sent successfully on attempt %d", attempt+1)
+		return extractResponseText(result), nil
 	}
 
-	// 解析响应
-	return extractResponseText(result), nil
+	return "", fmt.Errorf("failed to send message after %d retries: %w", c.maxRetries+1, lastErr)
 }
 
 // Close 关闭客户端

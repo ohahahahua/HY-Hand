@@ -111,14 +111,14 @@
           <el-tooltip
             v-if="agent.status !== 'running'"
             :content="getPublishDisabledReason(agent)"
-            :disabled="canPublish(agent)"
+            :disabled="canPublish(agent) && !processingAgents.has(agent.id)"
             placement="top"
           >
             <el-button
               type="success"
               size="small"
               @click.stop="handlePublish(agent)"
-              :disabled="!canPublish(agent)"
+              :disabled="!canPublish(agent) || processingAgents.has(agent.id)"
             >
               <el-icon><Upload /></el-icon>
               上线
@@ -129,6 +129,7 @@
             type="warning"
             size="small"
             @click.stop="handleOffline(agent)"
+            :disabled="processingAgents.has(agent.id)"
           >
             <el-icon><Download /></el-icon>
             下线
@@ -279,6 +280,9 @@ const showImportDialog = ref(false)
 const importData = ref('')
 const importing = ref(false)
 
+// 防止重复点击上线/下线按钮（0.5秒内不可重复操作）
+const processingAgents = ref<Set<string>>(new Set())
+
 // 表单
 const form = reactive({
   name: '',
@@ -414,6 +418,11 @@ const handlePublish = async (agent: Agent) => {
     return
   }
   
+  // 防止重复点击
+  if (processingAgents.value.has(agent.id)) return
+  processingAgents.value.add(agent.id)
+  setTimeout(() => processingAgents.value.delete(agent.id), 500)
+  
   try {
     const updatedAgent = await agentApi.start(agent.id) as Agent
     ElMessage.success(`Agent "${agent.name}" 已上线`)
@@ -429,6 +438,11 @@ const handlePublish = async (agent: Agent) => {
 
 // 下线 Agent
 const handleOffline = async (agent: Agent) => {
+  // 防止重复点击
+  if (processingAgents.value.has(agent.id)) return
+  processingAgents.value.add(agent.id)
+  setTimeout(() => processingAgents.value.delete(agent.id), 500)
+  
   try {
     const updatedAgent = await agentApi.stop(agent.id) as Agent
     ElMessage.success(`Agent "${agent.name}" 已下线`)

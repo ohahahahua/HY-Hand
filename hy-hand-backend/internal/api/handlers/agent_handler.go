@@ -291,9 +291,10 @@ func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
 
 // TestChatRequest 测试对话请求
 type TestChatRequest struct {
-	Message      string `json:"message" binding:"required"`
-	LLMConfigID  string `json:"llm_config_id" binding:"required"`
-	SystemPrompt string `json:"system_prompt"`
+	Message        string                   `json:"message" binding:"required"`
+	LLMConfigID    string                   `json:"llm_config_id" binding:"required"`
+	SystemPrompt   string                   `json:"system_prompt"`
+	CallableAgents []map[string]interface{} `json:"callable_agents"` // 可调用的 Agent 列表
 }
 
 // TestChat 测试对话（不需要启动 Agent）
@@ -311,12 +312,15 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 		return
 	}
 	
+	// 构建增强的 System Prompt（包含可调用 Agent 信息）
+	enhancedPrompt := buildEnhancedSystemPrompt(req.SystemPrompt, req.CallableAgents)
+	
 	// 构建消息
 	messages := []llm.Message{}
-	if req.SystemPrompt != "" {
+	if enhancedPrompt != "" {
 		messages = append(messages, llm.Message{
 			Role:    "system",
-			Content: req.SystemPrompt,
+			Content: enhancedPrompt,
 		})
 	}
 	messages = append(messages, llm.Message{
@@ -331,9 +335,164 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 		return
 	}
 	
+	llmOutput := response.Message.Content
+	
+	// 尝试解析 Agent 调用请求
+	agentCall := parseAgentCallRequest(llmOutput)
+	if agentCall != nil && agentCall.Action == "call_agent" {
+		// 在测试模式下，返回模拟的调用结果
+		c.JSON(http.StatusOK, gin.H{
+			"message": fmt.Sprintf("【测试模式】LLM 请求调用 Agent:\n- Agent ID: %s\n- 消息: %s\n\n注意：测试模式下不会真正执行 Agent 调用。请上线 Agent 后进行实际测试。", 
+				agentCall.AgentID, agentCall.Message),
+		})
+		return
+	}
+	
+	// 如果是 respond 动作，提取响应
+	if agentCall != nil && agentCall.Action == "respond" {
+		c.JSON(http.StatusOK, gin.H{
+			"message": agentCall.Response,
+		})
+		return
+	}
+	
+	// 直接返回 LLM 输出
 	c.JSON(http.StatusOK, gin.H{
-		"message": response.Message.Content,
+		"message": llmOutput,
 	})
+}
+
+// buildEnhancedSystemPrompt 构建包含可调用 Agent 信息的 System Prompt
+func buildEnhancedSystemPrompt(basePrompt string, callableAgents []map[string]interface{}) string {
+	if basePrompt == "" {
+		basePrompt = "You are a helpful assistant."
+	}
+	
+	if len(callableAgents) == 0 {
+		return basePrompt
+	}
+	
+	// 构建 Agent 列表
+	agentListStr := ""
+	for _, agent := range callableAgents {
+		name, _ := agent["name"].(string)
+		id, _ := agent["id"].(string)
+		desc, _ := agent["description"].(string)
+		if name == "" {
+			continue
+		}
+		agentListStr += fmt.Sprintf("- **%s** (ID: %s): %s\n", name, id, desc)
+	}
+	
+	if agentListStr == "" {
+		return basePrompt
+	}
+	
+	return fmt.Sprintf(`%s
+
+## 可调用的 Agent (A2A 协议)
+
+你可以调用以下 Agent 来协助完成任务：
+
+%s
+当用户询问你能调用哪些 Agent 时，请直接列出上面的 Agent 信息。
+
+### 如何调用 Agent
+
+当你需要其他 Agent 协助时，请使用以下 JSON 格式回复：
+
+`+"```json"+`
+{
+  "action": "call_agent",
+  "agent_id": "<agent_id>",
+  "message": "<要发送的消息>"
+}
+`+"```"+`
+
+### 如何直接回复
+
+当你有最终答案时：
+
+`+"```json"+`
+{
+  "action": "respond",
+  "response": "<你的回复>"
+}
+`+"```"+`
+
+如果不需要调用其他 Agent，也可以直接回复，不使用 JSON 格式。
+`, basePrompt, agentListStr)
+}
+
+// AgentCallRequest LLM 输出的 Agent 调用请求
+type AgentCallRequest struct {
+	Action   string `json:"action"`
+	AgentID  string `json:"agent_id"`
+	Message  string `json:"message"`
+	Response string `json:"response"`
+}
+
+// parseAgentCallRequest 解析 Agent 调用请求
+func parseAgentCallRequest(output string) *AgentCallRequest {
+	var request AgentCallRequest
+	
+	// 尝试直接解析 JSON
+	if err := json.Unmarshal([]byte(output), &request); err == nil {
+		if request.Action != "" {
+			return &request
+		}
+	}
+	
+	// 从 markdown 代码块中提取 JSON
+	jsonStr := extractJSONFromMarkdown(output)
+	if jsonStr != "" {
+		if err := json.Unmarshal([]byte(jsonStr), &request); err == nil {
+			if request.Action != "" {
+				return &request
+			}
+		}
+	}
+	
+	return nil
+}
+
+// extractJSONFromMarkdown 从 markdown 中提取 JSON
+func extractJSONFromMarkdown(text string) string {
+	// 查找 ```json 或 ``` 开始
+	start := -1
+	jsonStart := "```json"
+	for i := 0; i <= len(text)-len(jsonStart); i++ {
+		if text[i:i+len(jsonStart)] == jsonStart {
+			start = i + len(jsonStart)
+			break
+		}
+	}
+	if start == -1 {
+		for i := 0; i <= len(text)-3; i++ {
+			if text[i:i+3] == "```" {
+				start = i + 3
+				break
+			}
+		}
+	}
+	if start == -1 {
+		return ""
+	}
+
+	// 跳过换行
+	for start < len(text) && (text[start] == '\n' || text[start] == '\r') {
+		start++
+	}
+
+	// 查找结束的 ```
+	remaining := text[start:]
+	for i := 0; i <= len(remaining)-3; i++ {
+		if remaining[i:i+3] == "```" {
+			return text[start : start+i]
+		}
+	}
+
+	return ""
 }
 
 // ExportAgents 导出所有 Agent

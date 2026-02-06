@@ -44,7 +44,12 @@ export const agentApi = {
   },
 
   // 测试对话（不需要启动 Agent）
-  test(id: string, data: { message: string; llm_config_id: string; system_prompt?: string }) {
+  test(id: string, data: { 
+    message: string; 
+    llm_config_id: string; 
+    system_prompt?: string;
+    callable_agents?: Array<{ id: string; name: string; description: string }>;
+  }) {
     return http.post(`/agents/${id}/test`, data)
   },
 

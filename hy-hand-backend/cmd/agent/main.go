@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/a2a"
-	"github.com/a2aproject/a2a-go/a2aclient"
 	a2apkg "github.com/hy-hand/backend/internal/a2a"
 	"github.com/hy-hand/backend/internal/llm"
 	"github.com/hy-hand/backend/pkg/logger"
@@ -535,63 +534,25 @@ func (h *AgentMessageHandler) processWithLLM(ctx context.Context, userInput stri
 	return "", fmt.Errorf("maximum iterations reached")
 }
 
-// callAgent 通过 A2A 协议调用其他 Agent
+// callAgent 通过 A2A 协议调用其他 Agent（带重试）
 func (h *AgentMessageHandler) callAgent(ctx context.Context, targetAgentID, message string) (string, error) {
 	// 获取目标 Agent 的信息
 	agentURL := fmt.Sprintf("http://agent-%s:8080/a2a", targetAgentID)
 
-	// 创建 A2A 客户端
-	client, err := a2aclient.NewFromEndpoints(ctx, []a2a.AgentInterface{
-		{
-			URL:       agentURL,
-			Transport: a2a.TransportProtocolJSONRPC,
-		},
-	})
+	// 创建 A2A 客户端（使用封装的带重试功能的客户端）
+	client, err := a2apkg.NewA2AClient(ctx, agentURL, h.logger)
 	if err != nil {
 		return "", fmt.Errorf("failed to create client: %w", err)
 	}
-	defer client.Destroy()
+	defer client.Close()
 
-	// 发送消息
-	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: message})
-	result, err := client.SendMessage(ctx, &a2a.MessageSendParams{
-		Message: msg,
-	})
+	// 发送消息（内置重试逻辑）
+	result, err := client.SendMessage(ctx, message)
 	if err != nil {
 		return "", fmt.Errorf("failed to send message: %w", err)
 	}
 
-	// 提取响应
-	return extractResponseText(result), nil
-}
-
-// extractResponseText 从响应中提取文本
-func extractResponseText(result a2a.SendMessageResult) string {
-	switch r := result.(type) {
-	case *a2a.Task:
-		// Status 是值类型（不是指针），直接检查其 Message 字段
-		if r.Status.Message != nil {
-			for _, part := range r.Status.Message.Parts {
-				if textPart, ok := part.(a2a.TextPart); ok {
-					return textPart.Text
-				}
-			}
-		}
-		for _, artifact := range r.Artifacts {
-			for _, part := range artifact.Parts {
-				if textPart, ok := part.(a2a.TextPart); ok {
-					return textPart.Text
-				}
-			}
-		}
-	case *a2a.Message:
-		for _, part := range r.Parts {
-			if textPart, ok := part.(a2a.TextPart); ok {
-				return textPart.Text
-			}
-		}
-	}
-	return ""
+	return result, nil
 }
 
 // AgentCallRequest LLM 输出的 Agent 调用请求
