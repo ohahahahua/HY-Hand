@@ -4,6 +4,13 @@ import (
 	"time"
 )
 
+// MCP Server 来源常量
+const (
+	MCPSourceManual = "manual" // 后台手动创建
+	MCPSourcePush   = "push"   // 外部主动注册
+	MCPSourcePull   = "pull"   // 平台主动拉取
+)
+
 // MCPServer MCP Server 模型
 type MCPServer struct {
 	ID          string    `gorm:"type:varchar(100);primaryKey" json:"id"`
@@ -15,6 +22,26 @@ type MCPServer struct {
 	Enabled     bool      `gorm:"default:true" json:"enabled"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
+
+	// 来源标识：manual（后台手动创建）/ push（外部主动注册）/ pull（平台主动拉取）
+	Source string `gorm:"type:varchar(50);default:'manual';index:idx_mcp_source;uniqueIndex:idx_mcp_source_external_id,where:external_mcp_id <> ''" json:"source"`
+
+	// 外部 MCP 稳定身份（由平台签发，MCP 端长期保存并上报）
+	ExternalMCPID string `gorm:"type:varchar(100);default:'';index:idx_mcp_external_id;uniqueIndex:idx_mcp_source_external_id,where:external_mcp_id <> ''" json:"external_mcp_id,omitempty"`
+
+	// Push 模式字段
+	MCPToken      string     `gorm:"type:varchar(255);uniqueIndex:idx_mcp_token" json:"-"` // MCP 身份 Token（不返回前端）
+	VersionToken  string     `gorm:"type:varchar(255)" json:"version_token,omitempty"`     // 外部 MCP 上报的版本标识
+	LastHeartbeat *time.Time `gorm:"type:timestamp" json:"last_heartbeat,omitempty"`       // 最后心跳时间
+
+	// Pull 模式字段
+	PullInterval  int        `gorm:"default:0" json:"pull_interval,omitempty"`     // 轮询间隔（秒），0=不轮询
+	LastPullAt    *time.Time `gorm:"type:timestamp" json:"last_pull_at,omitempty"` // 最后拉取时间
+	LastPullError string     `gorm:"type:text" json:"last_pull_error,omitempty"`   // 最后拉取失败信息
+
+	// 共用字段
+	ToolsHash  string `gorm:"type:varchar(255)" json:"-"`   // tools 列表的 hash，用于检测变更
+	ToolsCount int    `gorm:"default:0" json:"tools_count"` // 工具数量
 }
 
 // TableName 指定表名
@@ -99,15 +126,15 @@ func (a *Agent) IsCapabilityExtractor() bool {
 
 // AgentMCPServerBinding Agent 和 MCP Server 的绑定关系
 type AgentMCPServerBinding struct {
-	ID            string    `gorm:"type:varchar(100);primaryKey" json:"id"`
-	AgentID       string    `gorm:"type:varchar(100);not null;index:idx_agent_id" json:"agent_id"`
-	MCPServerID   string    `gorm:"type:varchar(100);not null;index:idx_mcp_server_id" json:"mcp_server_id"`
-	Priority      int       `gorm:"default:0" json:"priority"`           // 优先级，数字越小优先级越高
-	Enabled       bool      `gorm:"default:true;index:idx_enabled" json:"enabled"`
-	Config        JSONB     `gorm:"type:jsonb" json:"config"` // Agent 特定的 MCP 配置
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
-	
+	ID          string    `gorm:"type:varchar(100);primaryKey" json:"id"`
+	AgentID     string    `gorm:"type:varchar(100);not null;index:idx_agent_id" json:"agent_id"`
+	MCPServerID string    `gorm:"type:varchar(100);not null;index:idx_mcp_server_id" json:"mcp_server_id"`
+	Priority    int       `gorm:"default:0" json:"priority"` // 优先级，数字越小优先级越高
+	Enabled     bool      `gorm:"default:true;index:idx_enabled" json:"enabled"`
+	Config      JSONB     `gorm:"type:jsonb" json:"config"` // Agent 特定的 MCP 配置
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+
 	// 关联
 	Agent     Agent     `gorm:"foreignKey:AgentID;constraint:OnDelete:CASCADE" json:"-"`
 	MCPServer MCPServer `gorm:"foreignKey:MCPServerID;constraint:OnDelete:CASCADE" json:"-"`

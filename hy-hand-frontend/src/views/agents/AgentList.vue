@@ -418,10 +418,9 @@ const handlePublish = async (agent: Agent) => {
     return
   }
   
-  // 防止重复点击
+  // 防止重复点击（防抖：在 API 完成后再冷却 2 秒）
   if (processingAgents.value.has(agent.id)) return
   processingAgents.value.add(agent.id)
-  setTimeout(() => processingAgents.value.delete(agent.id), 500)
   
   try {
     const updatedAgent = await agentApi.start(agent.id) as Agent
@@ -433,15 +432,17 @@ const handlePublish = async (agent: Agent) => {
     }
   } catch (error) {
     ElMessage.error('上线失败')
+  } finally {
+    // API 完成后再冷却 2 秒，防止状态切换后误触反向操作
+    setTimeout(() => processingAgents.value.delete(agent.id), 2000)
   }
 }
 
 // 下线 Agent
 const handleOffline = async (agent: Agent) => {
-  // 防止重复点击
+  // 防止重复点击（防抖：在 API 完成后再冷却 2 秒）
   if (processingAgents.value.has(agent.id)) return
   processingAgents.value.add(agent.id)
-  setTimeout(() => processingAgents.value.delete(agent.id), 500)
   
   try {
     const updatedAgent = await agentApi.stop(agent.id) as Agent
@@ -453,6 +454,9 @@ const handleOffline = async (agent: Agent) => {
     }
   } catch (error) {
     ElMessage.error('下线失败')
+  } finally {
+    // API 完成后再冷却 2 秒，防止状态切换后误触反向操作
+    setTimeout(() => processingAgents.value.delete(agent.id), 2000)
   }
 }
 
@@ -634,6 +638,27 @@ onUnmounted(() => {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 20px;
+}
+
+/* 移动端适配 */
+@media screen and (max-width: 768px) {
+  .agent-list {
+    padding: 12px;
+  }
+
+  .toolbar {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .toolbar .el-divider--vertical {
+    display: none;
+  }
+
+  .agent-grid {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
 }
 
 .empty-state {

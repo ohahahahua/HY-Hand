@@ -5,9 +5,20 @@
         <el-icon><Plus /></el-icon>
         添加 MCP Server
       </el-button>
+      <el-button type="success" @click="handleImportFromURL">
+        <el-icon><Link /></el-icon>
+        从 URL 导入
+      </el-button>
       <el-button @click="loadData">
         <el-icon><Refresh /></el-icon>
         刷新
+      </el-button>
+
+      <el-divider direction="vertical" />
+
+      <el-button type="warning" @click="goToDocs">
+        <el-icon><Document /></el-icon>
+        外部接入文档
       </el-button>
     </el-card>
 
@@ -17,10 +28,22 @@
         <el-table-column prop="name" label="名称" width="180" />
         <el-table-column prop="type" label="类型" width="150" />
         <el-table-column prop="url" label="URL" min-width="250" show-overflow-tooltip />
-        <el-table-column prop="status" label="状态" width="120">
+        <el-table-column label="来源" width="100">
           <template #default="{ row }">
-            <el-tag :type="row.status === 'active' ? 'success' : 'info'">
-              {{ row.status }}
+            <el-tag :type="row.source === 'push' ? 'warning' : row.source === 'pull' ? 'primary' : 'info'" size="small">
+              {{ row.source === 'push' ? '外部注册' : row.source === 'pull' ? '平台拉取' : '手动创建' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="工具数" width="80" align="center">
+          <template #default="{ row }">
+            {{ row.tools_count || 0 }}
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="100">
+          <template #default="{ row }">
+            <el-tag :type="row.enabled ? 'success' : 'danger'" size="small">
+              {{ row.enabled ? '启用' : '禁用' }}
             </el-tag>
           </template>
         </el-table-column>
@@ -51,11 +74,8 @@
         <el-form-item label="URL" prop="url">
           <el-input v-model="form.url" placeholder="请输入 URL" />
         </el-form-item>
-        <el-form-item label="状态" prop="status">
-          <el-select v-model="form.status" placeholder="请选择状态" style="width: 100%">
-            <el-option label="Active" value="active" />
-            <el-option label="Inactive" value="inactive" />
-          </el-select>
+        <el-form-item label="启用">
+          <el-switch v-model="form.enabled" />
         </el-form-item>
         <el-form-item label="配置">
           <el-input
@@ -71,14 +91,79 @@
         <el-button type="primary" @click="handleSubmit" :loading="submitting">确定</el-button>
       </template>
     </el-dialog>
+
+    <!-- 从 URL 导入对话框 -->
+    <el-dialog v-model="importDialogVisible" title="从 URL 导入 MCP Server" width="600px">
+      <el-form label-width="100px">
+        <el-form-item label="Server URL">
+          <el-input 
+            v-model="importURL" 
+            placeholder="请输入 MCP Server 的 URL，例如：http://localhost:3000/mcp"
+          >
+            <template #append>
+              <el-button 
+                type="primary" 
+                @click="handleParseURL" 
+                :loading="parsing"
+                :disabled="!importURL.trim()"
+              >
+                解析
+              </el-button>
+            </template>
+          </el-input>
+        </el-form-item>
+        
+        <!-- 解析结果预览 -->
+        <template v-if="parsedServer">
+          <el-divider content-position="left">解析结果</el-divider>
+          <el-form-item label="名称">
+            <el-input v-model="parsedServer.name" />
+          </el-form-item>
+          <el-form-item label="描述">
+            <el-input v-model="parsedServer.description" type="textarea" :rows="2" />
+          </el-form-item>
+          <el-form-item label="版本">
+            <el-input v-model="parsedServer.version" disabled />
+          </el-form-item>
+          <el-form-item label="类型">
+            <el-input v-model="parsedServer.type" disabled />
+          </el-form-item>
+          <el-form-item label="工具列表" v-if="parsedServer.tools && parsedServer.tools.length > 0">
+            <el-tag 
+              v-for="tool in parsedServer.tools" 
+              :key="tool.name" 
+              style="margin-right: 8px; margin-bottom: 8px;"
+            >
+              {{ tool.name }}
+            </el-tag>
+            <div class="form-tip">共 {{ parsedServer.tools.length }} 个工具</div>
+          </el-form-item>
+        </template>
+      </el-form>
+      <template #footer>
+        <el-button @click="importDialogVisible = false">取消</el-button>
+        <el-button 
+          type="primary" 
+          @click="handleImportSubmit" 
+          :loading="submitting"
+          :disabled="!parsedServer"
+        >
+          导入
+        </el-button>
+      </template>
+    </el-dialog>
+
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, reactive, computed } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox, type FormInstance } from 'element-plus'
 import { http } from '@/api/request'
 import type { MCPServer } from '@/types'
+
+const router = useRouter()
 
 // 数据
 const servers = ref<MCPServer[]>([])
@@ -89,12 +174,23 @@ const isEdit = ref(false)
 const currentServer = ref<MCPServer | null>(null)
 const formRef = ref<FormInstance>()
 
+// 导入相关
+const importDialogVisible = ref(false)
+const importURL = ref('')
+const parsing = ref(false)
+const parsedServer = ref<any>(null)
+
+// 跳转到文档中心
+const goToDocs = () => {
+  router.push({ path: '/docs', query: { doc: 'mcp-external-api' } })
+}
+
 // 表单
 const form = reactive({
   name: '',
   type: '',
   url: '',
-  status: 'active',
+  enabled: true,
   config: {}
 })
 
@@ -104,8 +200,7 @@ const configJson = ref('{}')
 const rules = {
   name: [{ required: true, message: '请输入名称', trigger: 'blur' }],
   type: [{ required: true, message: '请输入类型', trigger: 'blur' }],
-  url: [{ required: true, message: '请输入 URL', trigger: 'blur' }],
-  status: [{ required: true, message: '请选择状态', trigger: 'change' }]
+  url: [{ required: true, message: '请输入 URL', trigger: 'blur' }]
 }
 
 // 对话框标题
@@ -137,7 +232,7 @@ const handleEdit = (server: MCPServer) => {
   form.name = server.name
   form.type = server.type
   form.url = server.url
-  form.status = server.status
+  form.enabled = server.enabled !== false
   configJson.value = JSON.stringify(server.config || {}, null, 2)
   dialogVisible.value = true
 }
@@ -199,10 +294,66 @@ const resetForm = () => {
   form.name = ''
   form.type = ''
   form.url = ''
-  form.status = 'active'
+  form.enabled = true
   form.config = {}
   configJson.value = '{}'
   formRef.value?.resetFields()
+}
+
+// 从 URL 导入
+const handleImportFromURL = () => {
+  importURL.value = ''
+  parsedServer.value = null
+  importDialogVisible.value = true
+}
+
+// 解析 URL
+const handleParseURL = async () => {
+  if (!importURL.value.trim()) {
+    ElMessage.warning('请输入 URL')
+    return
+  }
+
+  parsing.value = true
+  try {
+    const result = await http.post('/mcp/servers/parse-url', {
+      url: importURL.value.trim()
+    })
+    parsedServer.value = result
+    ElMessage.success('解析成功')
+  } catch (error: any) {
+    ElMessage.error(error.response?.data?.details || '解析失败，请检查 URL 是否正确')
+    parsedServer.value = null
+  } finally {
+    parsing.value = false
+  }
+}
+
+// 提交导入
+const handleImportSubmit = async () => {
+  if (!parsedServer.value) {
+    ElMessage.warning('请先解析 URL')
+    return
+  }
+
+  submitting.value = true
+  try {
+    await http.post('/mcp/servers', {
+      name: parsedServer.value.name,
+      type: parsedServer.value.type,
+      url: parsedServer.value.url,
+      description: parsedServer.value.description,
+      status: 'active',
+      config: parsedServer.value.config
+    })
+    ElMessage.success('导入成功')
+    importDialogVisible.value = false
+    loadData()
+  } catch (error) {
+    ElMessage.error('导入失败')
+  } finally {
+    submitting.value = false
+  }
 }
 
 // 初始加载
@@ -220,5 +371,26 @@ loadData()
 
 .table-card {
   height: calc(100% - 100px);
+}
+
+.form-tip {
+  font-size: 12px;
+  color: #909399;
+  margin-top: 4px;
+}
+
+/* 移动端适配 */
+@media screen and (max-width: 768px) {
+  .toolbar-card :deep(.el-card__body) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .table-card {
+    height: auto;
+    max-height: calc(100vh - 200px);
+    overflow: auto;
+  }
 }
 </style>

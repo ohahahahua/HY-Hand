@@ -786,6 +786,25 @@ loadData()
     transform: rotate(360deg);
   }
 }
+
+/* 移动端适配 */
+@media screen and (max-width: 768px) {
+  .toolbar-card :deep(.el-card__body) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .toolbar-card .el-divider--vertical {
+    display: none;
+  }
+
+  .table-card {
+    height: auto;
+    max-height: calc(100vh - 200px);
+    overflow: auto;
+  }
+}
 </style>
 
 <style>

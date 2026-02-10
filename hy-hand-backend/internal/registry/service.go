@@ -174,7 +174,25 @@ func (s *Service) GetAgent(agentID string) (*a2a.AgentCard, error) {
 		return nil, fmt.Errorf("agent not found: %s", agentID)
 	}
 	
-	return entry.Card, nil
+	// 获取路由信息（内部访问地址）
+	route, routeExists := s.routes[agentID]
+	
+	// 复制 Card，避免修改原始数据
+	card := *entry.Card
+	
+	// 如果有路由信息，使用内部地址替换 Endpoint（用于容器间通信）
+	// 内部地址格式：http://agent-{id}:8080
+	if routeExists && route.TargetURL != "" {
+		// 构建完整的内部访问端点（去掉容器地址，改为通过 Traefik）
+		// Traefik 容器名在 dev 环境是 hy-hand-traefik-dev，但我们用服务名 traefik
+		externalURLBase := os.Getenv("AGENT_EXTERNAL_URL_BASE")
+		if externalURLBase == "" {
+			externalURLBase = "http://traefik:8081"
+		}
+		card.Endpoint = fmt.Sprintf("%s/agents/%s", externalURLBase, agentID)
+	}
+	
+	return &card, nil
 }
 
 // ListAgents 列出所有 Agent

@@ -43,14 +43,89 @@ export const agentApi = {
     return http.post(`/agents/${id}/execute`, data)
   },
 
-  // 测试对话（不需要启动 Agent）
+  // 测试对话（非流式，保留兼容）
   test(id: string, data: { 
     message: string; 
     llm_config_id: string; 
     system_prompt?: string;
     callable_agents?: Array<{ id: string; name: string; description: string }>;
   }) {
-    return http.post(`/agents/${id}/test`, data)
+    return http.post(`/agents/${id}/test`, { ...data, stream: false })
+  },
+
+  // 测试对话（SSE 流式）
+  testStream(
+    id: string,
+    data: {
+      message: string
+      llm_config_id: string
+      system_prompt?: string
+      callable_agents?: Array<{ id: string; name: string; description: string }>
+    },
+    onEvent: (event: { type: string; data: any }) => void,
+    onError?: (error: Error) => void,
+    onDone?: () => void
+  ): AbortController {
+    const controller = new AbortController()
+    const baseURL = import.meta.env.VITE_API_BASE_URL || '/api'
+    const url = `${baseURL}/agents/${id}/test`
+
+    fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...data, stream: true }),
+      signal: controller.signal,
+    })
+      .then(async (response) => {
+        if (!response.ok) {
+          const text = await response.text()
+          throw new Error(text || `HTTP ${response.status}`)
+        }
+
+        const reader = response.body!.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+
+          buffer += decoder.decode(value, { stream: true })
+          const lines = buffer.split('\n')
+          // 保留最后一个可能不完整的行
+          buffer = lines.pop() || ''
+
+          let currentEvent = ''
+          for (const line of lines) {
+            if (line.startsWith('event: ')) {
+              currentEvent = line.slice(7).trim()
+            } else if (line.startsWith('data: ')) {
+              const dataStr = line.slice(6)
+              try {
+                const data = JSON.parse(dataStr)
+                if (currentEvent === 'done') {
+                  onDone?.()
+                } else {
+                  onEvent({ type: currentEvent, data })
+                }
+              } catch {
+                // 忽略 JSON 解析失败
+              }
+              currentEvent = ''
+            }
+          }
+        }
+
+        // 处理 buffer 中剩余的内容
+        onDone?.()
+      })
+      .catch((err) => {
+        if (err.name !== 'AbortError') {
+          onError?.(err)
+        }
+      })
+
+    return controller
   },
 
   // 导出所有 Agent

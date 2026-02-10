@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"strconv"
 
 	"github.com/joho/godotenv"
 )
@@ -12,6 +13,7 @@ type Config struct {
 	Server   ServerConfig
 	Dify     DifyConfig
 	Log      LogConfig
+	MCP      MCPConfig
 }
 
 // DatabaseConfig 数据库配置
@@ -41,6 +43,14 @@ type LogConfig struct {
 	Level string
 }
 
+// MCPConfig MCP 外部注册配置
+type MCPConfig struct {
+	RegisterAPIKey   string // 外部 MCP 注册时需要的 API Key
+	HeartbeatTimeout int    // 心跳超时阈值（秒），默认 180
+	PullScanInterval int    // Pull 模式调度器扫描间隔（秒），默认 30
+	PullMaxFailures  int    // Pull 模式连续失败次数阈值，默认 5
+}
+
 // Load 加载配置
 func Load() (*Config, error) {
 	// 加载 .env 文件
@@ -66,12 +76,27 @@ func Load() (*Config, error) {
 		Log: LogConfig{
 			Level: getEnv("LOG_LEVEL", "info"),
 		},
+		MCP: MCPConfig{
+			RegisterAPIKey:   getEnv("MCP_REGISTER_API_KEY", ""),
+			HeartbeatTimeout: getEnvInt("MCP_HEARTBEAT_TIMEOUT", 180),
+			PullScanInterval: getEnvInt("MCP_PULL_SCAN_INTERVAL", 30),
+			PullMaxFailures:  getEnvInt("MCP_PULL_MAX_FAILURES", 5),
+		},
 	}, nil
 }
 
 func getEnv(key, defaultValue string) string {
 	if value := os.Getenv(key); value != "" {
 		return value
+	}
+	return defaultValue
+}
+
+func getEnvInt(key string, defaultValue int) int {
+	if value := os.Getenv(key); value != "" {
+		if intVal, err := strconv.Atoi(value); err == nil {
+			return intVal
+		}
 	}
 	return defaultValue
 }

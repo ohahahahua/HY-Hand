@@ -1,0 +1,862 @@
+package chat
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/hy-hand/backend/internal/llm"
+	"github.com/hy-hand/backend/pkg/logger"
+)
+
+// Step 统一的执行步骤（思考链 / 任务链）
+type Step struct {
+	Type      string                 `json:"type"`                // "understanding", "tool_call", "tool_result", "tool_error", "llm_call"
+	Content   string                 `json:"content,omitempty"`   // 文本内容
+	AgentID   string                 `json:"agent_id,omitempty"`  // 相关 Agent ID
+	ToolName  string                 `json:"tool_name,omitempty"` // 工具名称
+	ToolID    string                 `json:"tool_id,omitempty"`   // 工具调用 ID
+	Arguments string                 `json:"arguments,omitempty"` // 工具参数 (JSON)
+	Error     string                 `json:"error,omitempty"`     // 错误信息
+	Metadata  map[string]interface{} `json:"metadata,omitempty"`  // 扩展元数据
+	Timestamp time.Time              `json:"timestamp"`
+}
+
+// ChatResult 统一的对话执行结果
+type ChatResult struct {
+	Response string `json:"response"`
+	Steps    []Step `json:"steps"`
+}
+
+// CallableAgent 可调用的 Agent 信息
+type CallableAgent struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+// CallAgentFunc 调用其他 Agent 的函数签名
+// 由调用方注入具体实现（A2A 调用等）
+type CallAgentFunc func(ctx context.Context, agentID, message string) (string, error)
+
+// MCPToolRef 引用一个 MCP 工具及其所属服务器
+// 用于将 MCP Server 上的工具映射为 LLM function calling 的 tool
+type MCPToolRef struct {
+	ServerURL   string                 `json:"server_url"`    // MCP Server URL
+	ServerName  string                 `json:"server_name"`   // MCP Server 名称（用于显示）
+	ToolName    string                 `json:"tool_name"`     // MCP Server 上的原始工具名
+	LLMToolName string                 `json:"llm_tool_name"` // 注册给 LLM 的工具名（可能带前缀以消歧）
+	Description string                 `json:"description"`
+	InputSchema map[string]interface{} `json:"input_schema"`
+}
+
+// CallMCPToolFunc 调用 MCP 工具的函数签名
+// 由调用方注入具体实现（通过 MCPClient HTTP 调用 MCP Server）
+type CallMCPToolFunc func(ctx context.Context, serverURL, toolName string, arguments map[string]interface{}) (string, error)
+
+// StepCallback 步骤回调函数，每产生一个 Step 立即调用
+// 用于 SSE 流式推送等场景；不设置时 steps 仅累积在最终结果中
+type StepCallback func(step Step)
+
+// ChatConfig 核心执行函数的配置
+type ChatConfig struct {
+	LLMClient      llm.Client
+	SystemPrompt   string
+	CallableAgents []CallableAgent
+	CallAgentFn    CallAgentFunc   // 调用其他 Agent 的函数
+	MCPTools       []MCPToolRef    // MCP 工具列表（来自绑定的 MCP Server）
+	CallMCPToolFn  CallMCPToolFunc // 调用 MCP 工具的函数
+	Logger         logger.Logger
+	MaxIterations  int             // 最大迭代次数，默认 5
+	OnStep         StepCallback    // 实时步骤回调（可选，流式场景使用）
+}
+
+// ExecuteChat 核心对话执行函数（统一入口）
+// 测试模式和线上 Agent 共用此函数
+func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*ChatResult, error) {
+	if cfg.LLMClient == nil {
+		return nil, fmt.Errorf("LLM client is not configured")
+	}
+
+	maxIterations := cfg.MaxIterations
+	if maxIterations <= 0 {
+		maxIterations = 5
+	}
+
+	log := cfg.Logger
+
+	steps := []Step{}
+
+	// emitStep 记录步骤并触发实时回调
+	emitStep := func(s Step) {
+		steps = append(steps, s)
+		if cfg.OnStep != nil {
+			cfg.OnStep(s)
+		}
+	}
+
+	// 构建增强的 System Prompt
+	supportsTools := false
+	if toolClient, ok := cfg.LLMClient.(llm.ToolCapableClient); ok && toolClient.SupportsTools() {
+		supportsTools = true
+	}
+	enhancedPrompt := BuildEnhancedSystemPrompt(cfg.SystemPrompt, cfg.CallableAgents, supportsTools)
+	if log != nil {
+		if cfg.SystemPrompt == "" {
+			log.Info("ChatConfig.SystemPrompt: empty")
+		} else {
+			log.Info("ChatConfig.SystemPrompt: len=%d", len(cfg.SystemPrompt))
+		}
+		log.Info("Enhanced prompt: len=%d (supportsTools=%v)", len(enhancedPrompt), supportsTools)
+		if enhancedPrompt != "" {
+			log.Info("Enhanced prompt content:\n%s", enhancedPrompt)
+		}
+	}
+
+	// 构建消息
+	messages := []llm.Message{}
+	if enhancedPrompt != "" {
+		messages = append(messages, llm.Message{
+			Role:    "system",
+			Content: enhancedPrompt,
+		})
+	}
+	messages = append(messages, llm.Message{
+		Role:    "user",
+		Content: userMessage,
+	})
+	if log != nil {
+		log.Info("LLM messages count: %d", len(messages))
+		for i, msg := range messages {
+			log.Info("LLM message[%d] role=%s content:\n%s", i, msg.Role, msg.Content)
+		}
+	}
+
+	// 主循环
+	for i := 0; i < maxIterations; i++ {
+		if log != nil {
+			log.Info("LLM iteration %d", i+1)
+		}
+
+		// 优先使用 tool calling（如果模型支持）
+		if toolClient, ok := cfg.LLMClient.(llm.ToolCapableClient); ok && toolClient.SupportsTools() {
+			tools, mcpToolMap := buildAllTools(cfg.CallableAgents, cfg.MCPTools)
+
+			var response *llm.Response
+			var err error
+
+			// 如果支持流式且设置了 OnStep，走流式路径（逐 token 推送）
+			if streamClient, ok2 := cfg.LLMClient.(llm.StreamToolCapableClient); ok2 && cfg.OnStep != nil {
+				response, err = callWithRetry(ctx, log, "ChatWithToolsStream", func() (*llm.Response, error) {
+					return streamClient.ChatWithToolsStream(ctx, messages, tools, &llm.Options{}, func(token string) {
+						emitStep(Step{
+							Type:      "token",
+							Content:   token,
+							Timestamp: time.Now(),
+						})
+					})
+				})
+			} else {
+				response, err = callWithRetry(ctx, log, "ChatWithTools", func() (*llm.Response, error) {
+					return toolClient.ChatWithTools(ctx, messages, tools, &llm.Options{})
+				})
+			}
+			if err != nil {
+				return nil, fmt.Errorf("LLM call failed: %w", err)
+			}
+			logLLMResponse(log, response)
+			if log != nil {
+				log.Info("LLM response content:\n%s", response.Message.Content)
+				if len(response.ToolCalls) > 0 {
+					log.Info("LLM tool_calls count: %d", len(response.ToolCalls))
+					for i, tc := range response.ToolCalls {
+						log.Info("LLM tool_call[%d] name=%s id=%s args=%s", i, tc.Name, tc.ID, tc.Arguments)
+					}
+				}
+			}
+
+			// 推送思考过程（模型原生 thinking，如 DeepSeek <think>）
+			thought := normalizeThinkingContent(response.ThinkingProcess)
+			if thought == "" {
+				thought = normalizeThinkingContent(response.Message.Content)
+			}
+			if thought != "" {
+				emitStep(Step{
+					Type:      "thinking",
+					Content:   thought,
+					Timestamp: time.Now(),
+				})
+			}
+
+			// 没有 tool calls，说明是最终回复
+			if len(response.ToolCalls) == 0 {
+				// 推送结论
+				emitStep(Step{
+					Type:      "conclusion",
+					Content:   response.Message.Content,
+					Timestamp: time.Now(),
+				})
+				return &ChatResult{
+					Response: response.Message.Content,
+					Steps:    steps,
+				}, nil
+			}
+
+			// LLM 在调用工具的同时可能输出了思考内容（非流式场景）
+			// 这里不再直接透传原始内容，避免输出 tool_code / JSON 指令
+
+			// 记录 assistant 的 tool_calls
+			messages = append(messages, llm.Message{
+				Role:      "assistant",
+				Content:   response.Message.Content,
+				ToolCalls: response.ToolCalls,
+			})
+
+			// 执行每个 tool_call（支持 call_agent + MCP 工具）
+			for _, tc := range response.ToolCalls {
+				var toolResult string
+				var step Step
+
+				if tc.Name == "call_agent" {
+					// Agent 调用
+					var args callAgentToolArgs
+					agentName := tc.Name
+					if tc.ParseArguments(&args) == nil {
+						if args.AgentName != "" {
+							agentName = args.AgentName
+						} else if args.AgentID != "" {
+							agentName = resolveAgentNameByID(args.AgentID, cfg.CallableAgents)
+						}
+					}
+					emitStep(Step{
+						Type:      "tool_call",
+						ToolName:  agentName,
+						ToolID:    tc.ID,
+						Arguments: tc.Arguments,
+						Timestamp: time.Now(),
+					})
+					toolResult, step = executeCallAgentTool(ctx, tc, cfg.CallableAgents, cfg.CallAgentFn)
+				} else if ref, ok := mcpToolMap[tc.Name]; ok {
+					// MCP 工具调用
+					displayName := ref.ToolName
+					if ref.ServerName != "" {
+						displayName = ref.ServerName + "/" + ref.ToolName
+					}
+					emitStep(Step{
+						Type:      "tool_call",
+						ToolName:  displayName,
+						ToolID:    tc.ID,
+						Arguments: tc.Arguments,
+						Timestamp: time.Now(),
+					})
+					toolResult, step = executeMCPTool(ctx, tc, ref, cfg.CallMCPToolFn)
+				} else {
+					// 未知工具
+					errMsg := fmt.Sprintf("unsupported tool: %s", tc.Name)
+					emitStep(Step{
+						Type:      "tool_call",
+						ToolName:  tc.Name,
+						ToolID:    tc.ID,
+						Arguments: tc.Arguments,
+						Timestamp: time.Now(),
+					})
+					toolResult = errMsg
+					step = Step{Type: "tool_error", ToolName: tc.Name, ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}
+				}
+
+				emitStep(step)
+				messages = append(messages, llm.Message{
+					Role:       "tool",
+					Name:       tc.Name,
+					ToolCallID: tc.ID,
+					Content:    toolResult,
+				})
+			}
+			continue
+		}
+
+		// 不支持 tools 时，退回到文本解析流程
+		response, err := callWithRetry(ctx, log, "Chat", func() (*llm.Response, error) {
+			return cfg.LLMClient.Chat(ctx, messages, &llm.Options{})
+		})
+		if err != nil {
+			return nil, fmt.Errorf("LLM call failed: %w", err)
+		}
+		logLLMResponse(log, response)
+		if log != nil {
+			log.Info("LLM response content:\n%s", response.Message.Content)
+			if len(response.ToolCalls) > 0 {
+				log.Info("LLM tool_calls count: %d", len(response.ToolCalls))
+				for i, tc := range response.ToolCalls {
+					log.Info("LLM tool_call[%d] name=%s id=%s args=%s", i, tc.Name, tc.ID, tc.Arguments)
+				}
+			}
+		}
+
+		// 推送思考过程
+		if response.ThinkingProcess != "" {
+			emitStep(Step{
+				Type:      "thinking",
+				Content:   response.ThinkingProcess,
+				Timestamp: time.Now(),
+			})
+		}
+
+		llmOutput := response.Message.Content
+
+		agentCall := ParseAgentCallRequest(llmOutput)
+
+		if agentCall != nil && agentCall.Action == "call_agent" {
+			// LLM 输出中包含调用指令，推送思考内容
+			emitStep(Step{
+				Type:      "thinking",
+				Content:   fmt.Sprintf("决定调用 Agent: %s", agentCall.AgentID),
+				Timestamp: time.Now(),
+			})
+			emitStep(Step{
+				Type:      "tool_call",
+				AgentID:   agentCall.AgentID,
+				Content:   agentCall.Message,
+				Timestamp: time.Now(),
+			})
+
+			if cfg.CallAgentFn == nil {
+				errMsg := "no call_agent function configured"
+				emitStep(Step{Type: "tool_error", Error: errMsg, Timestamp: time.Now()})
+				messages = append(messages, llm.Message{Role: "assistant", Content: llmOutput})
+				messages = append(messages, llm.Message{
+					Role:    "user",
+					Content: fmt.Sprintf("调用 Agent 失败: %s\n请尝试自己回答用户的问题，不要再调用 Agent。", errMsg),
+				})
+				continue
+			}
+
+			agentResult, err := cfg.CallAgentFn(ctx, agentCall.AgentID, agentCall.Message)
+			if err != nil {
+				emitStep(Step{Type: "tool_error", Error: err.Error(), Timestamp: time.Now()})
+				messages = append(messages, llm.Message{Role: "assistant", Content: llmOutput})
+				messages = append(messages, llm.Message{
+					Role:    "user",
+					Content: fmt.Sprintf("调用 Agent 失败: %v\n请尝试自己回答用户的问题，不要再调用 Agent。", err),
+				})
+				continue
+			}
+
+			emitStep(Step{Type: "tool_result", Content: agentResult, Timestamp: time.Now()})
+			messages = append(messages, llm.Message{Role: "assistant", Content: llmOutput})
+			messages = append(messages, llm.Message{
+				Role:    "user",
+				Content: fmt.Sprintf("Agent '%s' 返回了结果: %s\n\n请根据这个结果，为用户提供最终回复。", agentCall.AgentID, agentResult),
+			})
+			continue
+		}
+
+		if agentCall != nil && agentCall.Action == "respond" {
+			emitStep(Step{
+				Type:      "conclusion",
+				Content:   agentCall.Response,
+				Timestamp: time.Now(),
+			})
+			return &ChatResult{
+				Response: agentCall.Response,
+				Steps:    steps,
+			}, nil
+		}
+
+		// 普通文本回复
+		emitStep(Step{
+			Type:      "conclusion",
+			Content:   llmOutput,
+			Timestamp: time.Now(),
+		})
+		return &ChatResult{
+			Response: llmOutput,
+			Steps:    steps,
+		}, nil
+	}
+
+	return &ChatResult{
+		Response: "处理超过最大迭代次数，请简化请求后重试。",
+		Steps:    steps,
+	}, nil
+}
+
+// ========== 工具相关 ==========
+
+type callAgentToolArgs struct {
+	AgentID   string `json:"agent_id"`
+	AgentName string `json:"agent_name"`
+	Message   string `json:"message"`
+}
+
+func buildCallAgentTool() llm.Tool {
+	return llm.Tool{
+		Name:        "call_agent",
+		Description: "Call another agent by ID (or by name if ID is unknown).",
+		Parameters: map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"agent_id": map[string]interface{}{
+					"type":        "string",
+					"description": "Target agent ID",
+				},
+				"agent_name": map[string]interface{}{
+					"type":        "string",
+					"description": "Target agent name (optional)",
+				},
+				"message": map[string]interface{}{
+					"type":        "string",
+					"description": "Message to send to the agent",
+				},
+			},
+			"required": []string{"message"},
+		},
+	}
+}
+
+func executeCallAgentTool(ctx context.Context, tc llm.ToolCall, callableAgents []CallableAgent, callFn CallAgentFunc) (string, Step) {
+	if tc.Name != "call_agent" {
+		errMsg := "unsupported tool: " + tc.Name
+		return errMsg, Step{Type: "tool_error", Error: errMsg, Timestamp: time.Now()}
+	}
+
+	var args callAgentToolArgs
+	if err := tc.ParseArguments(&args); err != nil {
+		errMsg := "invalid tool arguments: " + err.Error()
+		return errMsg, Step{Type: "tool_error", Error: errMsg, Timestamp: time.Now()}
+	}
+
+	agentID := strings.TrimSpace(args.AgentID)
+	agentName := args.AgentName
+	if agentID == "" && agentName != "" {
+		agentID = resolveAgentIDByName(agentName, callableAgents)
+	}
+	if agentID == "" {
+		errMsg := "agent_id is empty"
+		return errMsg, Step{Type: "tool_error", Error: errMsg, Timestamp: time.Now()}
+	}
+
+	// 解析 Agent 名字（用于前端显示）
+	if agentName == "" {
+		agentName = resolveAgentNameByID(agentID, callableAgents)
+	}
+
+	if callFn == nil {
+		errMsg := "no call_agent function configured"
+		return errMsg, Step{Type: "tool_error", Error: errMsg, AgentID: agentID, ToolName: agentName, Timestamp: time.Now()}
+	}
+
+	result, err := callFn(ctx, agentID, args.Message)
+	if err != nil {
+		return err.Error(), Step{Type: "tool_error", Error: err.Error(), AgentID: agentID, ToolName: agentName, Timestamp: time.Now()}
+	}
+
+	return result, Step{Type: "tool_result", Content: result, AgentID: agentID, ToolName: agentName, Timestamp: time.Now()}
+}
+
+// buildAllTools 构建完整的 LLM 工具列表（call_agent + MCP 工具）
+// 返回工具列表和 MCP 工具名 → MCPToolRef 的映射
+func buildAllTools(callableAgents []CallableAgent, mcpTools []MCPToolRef) ([]llm.Tool, map[string]*MCPToolRef) {
+	tools := []llm.Tool{}
+	mcpToolMap := map[string]*MCPToolRef{}
+	usedNames := map[string]bool{}
+
+	// 1. 如果有可调用的 Agent，添加 call_agent 工具
+	if len(callableAgents) > 0 {
+		tools = append(tools, buildCallAgentTool())
+		usedNames["call_agent"] = true
+	}
+
+	// 2. 添加 MCP 工具
+	for i := range mcpTools {
+		ref := &mcpTools[i]
+		name := ref.LLMToolName
+		if name == "" {
+			name = ref.ToolName
+		}
+
+		// 处理名称冲突：用 ServerName 前缀消歧
+		if usedNames[name] {
+			name = ref.ServerName + "_" + ref.ToolName
+		}
+		if usedNames[name] {
+			// 仍然冲突，跳过并记录
+			continue
+		}
+		usedNames[name] = true
+		ref.LLMToolName = name
+
+		tools = append(tools, llm.Tool{
+			Name:        name,
+			Description: ref.Description,
+			Parameters:  ref.InputSchema,
+		})
+		mcpToolMap[name] = ref
+	}
+
+	return tools, mcpToolMap
+}
+
+// executeMCPTool 执行 MCP 工具调用
+func executeMCPTool(ctx context.Context, tc llm.ToolCall, ref *MCPToolRef, callFn CallMCPToolFunc) (string, Step) {
+	displayName := ref.ToolName
+	if ref.ServerName != "" {
+		displayName = ref.ServerName + "/" + ref.ToolName
+	}
+
+	if callFn == nil {
+		errMsg := "MCP tool calling not configured"
+		return errMsg, Step{Type: "tool_error", ToolName: displayName, ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}
+	}
+
+	// 解析参数
+	var args map[string]interface{}
+	if err := tc.ParseArguments(&args); err != nil {
+		errMsg := "invalid tool arguments: " + err.Error()
+		return errMsg, Step{Type: "tool_error", ToolName: displayName, ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}
+	}
+
+	result, err := callFn(ctx, ref.ServerURL, ref.ToolName, args)
+	if err != nil {
+		return err.Error(), Step{Type: "tool_error", ToolName: displayName, ToolID: tc.ID, Error: err.Error(), Timestamp: time.Now()}
+	}
+
+	return result, Step{Type: "tool_result", ToolName: displayName, ToolID: tc.ID, Content: result, Timestamp: time.Now()}
+}
+
+func resolveAgentIDByName(name string, agents []CallableAgent) string {
+	for _, a := range agents {
+		if a.Name == name {
+			return a.ID
+		}
+	}
+	return ""
+}
+
+func resolveAgentNameByID(id string, agents []CallableAgent) string {
+	for _, a := range agents {
+		if a.ID == id {
+			return a.Name
+		}
+	}
+	return id
+}
+
+// ========== System Prompt 构建 ==========
+
+// BuildEnhancedSystemPrompt 构建包含可调用 Agent 信息的 System Prompt
+// supportsTools 为 true 时，只提供 Agent 列表信息，不写 JSON 调用格式（由 tool calling 处理）
+func BuildEnhancedSystemPrompt(basePrompt string, callableAgents []CallableAgent, supportsTools bool) string {
+	if basePrompt == "" {
+		basePrompt = "You are a helpful assistant."
+	}
+
+	if len(callableAgents) == 0 {
+		return basePrompt
+	}
+
+	agentListStr := ""
+	for _, agent := range callableAgents {
+		if agent.Name == "" {
+			continue
+		}
+		agentListStr += fmt.Sprintf("- **%s** (ID: %s): %s\n", agent.Name, agent.ID, agent.Description)
+	}
+
+	if agentListStr == "" {
+		return basePrompt
+	}
+
+	if supportsTools {
+		// 模型支持 function calling，只提供 Agent 信息，调用方式由 tool 定义决定
+		return fmt.Sprintf(`%s
+
+## 可调用的 Agent
+
+你可以通过 call_agent 工具调用以下 Agent 来协助完成任务：
+
+%s
+当你需要某个 Agent 协助时，请使用 call_agent 工具，传入对应的 agent_id 和消息。
+当用户询问你能调用哪些 Agent 时，请直接列出上面的 Agent 信息。
+不要自己编造 JSON 格式来调用 Agent，必须使用 call_agent 工具。
+`, basePrompt, agentListStr)
+	}
+
+	// 模型不支持 function calling，用 JSON 文本格式引导
+	return fmt.Sprintf(`%s
+
+## 可调用的 Agent (A2A 协议)
+
+你可以调用以下 Agent 来协助完成任务：
+
+%s
+当用户询问你能调用哪些 Agent 时，请直接列出上面的 Agent 信息。
+
+### 如何调用 Agent
+
+当你需要其他 Agent 协助时，请严格使用以下 JSON 格式回复（不要添加任何其他文本）：
+
+`+"```json"+`
+{
+  "action": "call_agent",
+  "agent_id": "<agent_id>",
+  "message": "<要发送的消息>"
+}
+`+"```"+`
+
+### 如何直接回复
+
+当你有最终答案时：
+
+`+"```json"+`
+{
+  "action": "respond",
+  "response": "<你的回复>"
+}
+`+"```"+`
+
+如果不需要调用其他 Agent，也可以直接回复，不使用 JSON 格式。
+`, basePrompt, agentListStr)
+}
+
+// ========== JSON 解析 ==========
+
+// AgentCallRequest LLM 输出的 Agent 调用请求
+type AgentCallRequest struct {
+	Action   string `json:"action"`
+	AgentID  string `json:"agent_id"`
+	Message  string `json:"message"`
+	Response string `json:"response"`
+}
+
+// ParseAgentCallRequest 解析 Agent 调用请求
+func ParseAgentCallRequest(output string) *AgentCallRequest {
+	var request AgentCallRequest
+
+	if err := json.Unmarshal([]byte(output), &request); err == nil {
+		if request.Action != "" {
+			return &request
+		}
+	}
+
+	jsonStr := ExtractJSONFromMarkdown(output)
+	if jsonStr != "" {
+		if err := json.Unmarshal([]byte(jsonStr), &request); err == nil {
+			if request.Action != "" {
+				return &request
+			}
+		}
+	}
+
+	return nil
+}
+
+// ExtractJSONFromMarkdown 从 markdown 中提取 JSON
+func ExtractJSONFromMarkdown(text string) string {
+	start := -1
+	jsonStart := "```json"
+	for i := 0; i <= len(text)-len(jsonStart); i++ {
+		if text[i:i+len(jsonStart)] == jsonStart {
+			start = i + len(jsonStart)
+			break
+		}
+	}
+	if start == -1 {
+		for i := 0; i <= len(text)-3; i++ {
+			if text[i:i+3] == "```" {
+				start = i + 3
+				break
+			}
+		}
+	}
+	if start == -1 {
+		return ""
+	}
+
+	for start < len(text) && (text[start] == '\n' || text[start] == '\r') {
+		start++
+	}
+
+	remaining := text[start:]
+	for i := 0; i <= len(remaining)-3; i++ {
+		if remaining[i:i+3] == "```" {
+			return text[start : start+i]
+		}
+	}
+
+	return ""
+}
+
+// normalizeThinkingContent 过滤掉 tool_code 或 JSON 指令等非思考内容
+func normalizeThinkingContent(content string) string {
+	if content == "" {
+		return ""
+	}
+	// 如果包含 tool_code 或明确的 call_agent JSON，直接丢弃
+	lower := strings.ToLower(content)
+	if strings.Contains(lower, "tool_code") ||
+		strings.Contains(lower, "call_agent") ||
+		strings.Contains(lower, "\"action\"") ||
+		strings.Contains(lower, "```json") {
+		return ""
+	}
+	return strings.TrimSpace(content)
+}
+
+// ========== SSE 流式执行 ==========
+
+// SSEWriter SSE 事件写入接口
+// 由 gin.ResponseWriter 和 http.ResponseWriter 均可满足
+type SSEWriter interface {
+	Write(p []byte) (n int, err error)
+	Flush()
+}
+
+// FlusherWriter 将 io.Writer + Flush 函数组合为 SSEWriter
+// 用于标准库 http.ResponseWriter + http.Flusher 的场景
+type FlusherWriter struct {
+	W       io.Writer
+	FlushFn func()
+}
+
+func (fw *FlusherWriter) Write(p []byte) (int, error) { return fw.W.Write(p) }
+func (fw *FlusherWriter) Flush()                       { fw.FlushFn() }
+
+// ExecuteChatSSE 以 SSE 流式方式执行对话
+// 自动设置 OnStep 回调，实时推送 steps，最后推送 final + done
+func ExecuteChatSSE(ctx context.Context, cfg *ChatConfig, userMessage string, w SSEWriter) {
+	writeEvent := func(event string, data interface{}) {
+		payload, _ := json.Marshal(data)
+		fmt.Fprintf(w, "event: %s\n", event)
+		fmt.Fprintf(w, "data: %s\n\n", string(payload))
+		w.Flush()
+	}
+
+	cfg.OnStep = func(step Step) {
+		writeEvent(step.Type, step)
+	}
+
+	result, err := ExecuteChat(ctx, cfg, userMessage)
+	if err != nil {
+		writeEvent("error", map[string]string{"error": err.Error()})
+		return
+	}
+
+	writeEvent("final", map[string]string{"message": result.Response})
+	writeEvent("done", map[string]interface{}{})
+}
+
+// ========== 工具函数 ==========
+
+// ParseCallableAgentsFromConfig 从 config map 解析 callable_agents
+func ParseCallableAgentsFromConfig(config map[string]interface{}) []CallableAgent {
+	agents := []CallableAgent{}
+	if config == nil {
+		return agents
+	}
+
+	rawAgents, ok := config["callable_agents"].([]interface{})
+	if !ok {
+		return agents
+	}
+
+	for _, a := range rawAgents {
+		if agentMap, ok := a.(map[string]interface{}); ok {
+			agents = append(agents, CallableAgent{
+				ID:          getStringFromMap(agentMap, "id"),
+				Name:        getStringFromMap(agentMap, "name"),
+				Description: getStringFromMap(agentMap, "description"),
+			})
+		}
+	}
+	return agents
+}
+
+// CallableAgentsFromMaps 从 []map[string]interface{} 转换为 []CallableAgent
+func CallableAgentsFromMaps(maps []map[string]interface{}) []CallableAgent {
+	agents := make([]CallableAgent, 0, len(maps))
+	for _, m := range maps {
+		agents = append(agents, CallableAgent{
+			ID:          getStringFromMap(m, "id"),
+			Name:        getStringFromMap(m, "name"),
+			Description: getStringFromMap(m, "description"),
+		})
+	}
+	return agents
+}
+
+func getStringFromMap(m map[string]interface{}, key string) string {
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+// ========== LLM 调用重试和日志 ==========
+
+// callWithRetry 带重试的 LLM 调用
+func callWithRetry(ctx context.Context, log logger.Logger, callType string, fn func() (*llm.Response, error)) (*llm.Response, error) {
+	maxRetries := 3
+	retryDelay := time.Second
+
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		if log != nil && attempt > 1 {
+			log.Info("%s attempt %d/%d", callType, attempt, maxRetries)
+		}
+
+		resp, err := fn()
+		if err == nil {
+			return resp, nil
+		}
+
+		// 最后一次尝试失败
+		if attempt == maxRetries {
+			if log != nil {
+				log.Error("%s failed after %d attempts: %v", callType, maxRetries, err)
+			}
+			return nil, err
+		}
+
+		// 等待后重试
+		if log != nil {
+			log.Info("%s attempt %d failed: %v, retrying in %v...", callType, attempt, err, retryDelay)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(retryDelay):
+			// 指数退避
+			retryDelay *= 2
+		}
+	}
+
+	return nil, fmt.Errorf("unreachable")
+}
+
+// logLLMResponse 打印 LLM 响应
+func logLLMResponse(log logger.Logger, resp *llm.Response) {
+	if log == nil || resp == nil {
+		return
+	}
+
+	log.Info("LLM Response - role=%s, content_len=%d, tool_calls=%d",
+		resp.Message.Role,
+		len(resp.Message.Content),
+		len(resp.ToolCalls))
+
+	if resp.Message.Content != "" {
+		log.Info("LLM Response content:\n%s", resp.Message.Content)
+	}
+
+	if resp.ThinkingProcess != "" {
+		log.Info("LLM Response thinking:\n%s", resp.ThinkingProcess)
+	}
+
+	for i, tc := range resp.ToolCalls {
+		log.Info("LLM Response tool_call[%d]: name=%s, id=%s, args=%s",
+			i, tc.Name, tc.ID, tc.Arguments)
+	}
+}

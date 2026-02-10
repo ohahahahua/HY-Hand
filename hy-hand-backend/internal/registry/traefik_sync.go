@@ -127,11 +127,16 @@ func (t *TraefikSync) AddRoute(route *RouteEntry) error {
 	// 使用容器内部地址
 	internalURL := fmt.Sprintf("http://agent-%s:8080", route.AgentID)
 
+	// 路由规则排除浏览器页面请求（Accept: text/html），避免与前端 SPA 路由冲突
+	// 浏览器刷新页面时发送 Accept: text/html → 不匹配此规则 → 由前端处理
+	// A2A 协议调用发送 Accept: application/json → 匹配此规则 → 转发到 Agent 容器
+	routeRule := fmt.Sprintf("PathPrefix(`%s`) && !HeaderRegexp(`Accept`, `text/html`)", route.Path)
+
 	config := TraefikConfig{
 		HTTP: TraefikHTTP{
 			Routers: map[string]TraefikRouter{
 				routerName: {
-					Rule:        fmt.Sprintf("PathPrefix(`%s`)", route.Path),
+					Rule:        routeRule,
 					Service:     serviceName,
 					EntryPoints: []string{"web"},
 					Middlewares: []string{middlewareName},
@@ -230,11 +235,14 @@ func (t *TraefikSync) SyncRoutes(routes map[string]*RouteEntry) error {
 		middlewareName := fmt.Sprintf("agent-%s-stripprefix", route.AgentID)
 		internalURL := fmt.Sprintf("http://agent-%s:8080", route.AgentID)
 
+		// 路由规则排除浏览器页面请求，避免与前端 SPA 路由冲突
+		routeRule := fmt.Sprintf("PathPrefix(`%s`) && !HeaderRegexp(`Accept`, `text/html`)", route.Path)
+
 		config := TraefikConfig{
 			HTTP: TraefikHTTP{
 				Routers: map[string]TraefikRouter{
 					routerName: {
-						Rule:        fmt.Sprintf("PathPrefix(`%s`)", route.Path),
+						Rule:        routeRule,
 						Service:     serviceName,
 						EntryPoints: []string{"web"},
 						Middlewares: []string{middlewareName},

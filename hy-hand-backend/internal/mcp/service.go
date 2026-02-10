@@ -2,17 +2,22 @@ package mcp
 
 import (
 	"github.com/hy-hand/backend/internal/database/models"
+	"github.com/hy-hand/backend/pkg/logger"
 	"gorm.io/gorm"
 )
 
 // Service MCP 管理服务
 type Service struct {
-	db *gorm.DB
+	db  *gorm.DB
+	log logger.Logger
 }
 
 // NewService 创建 MCP 服务
 func NewService(db *gorm.DB) *Service {
-	return &Service{db: db}
+	return &Service{
+		db:  db,
+		log: logger.NewLogger("info"),
+	}
 }
 
 // CreateMCPServer 创建 MCP Server

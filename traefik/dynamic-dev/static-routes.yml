@@ -9,7 +9,17 @@ http:
         - web
       priority: 100
 
-    # 前端路由
+    # 前端 SPA 路由（浏览器页面请求）
+    # 浏览器刷新/导航时 Accept 头以 text/html 开头，
+    # 而 A2A 协议和 API 调用使用 application/json，以此区分
+    frontend-spa-router:
+      rule: "HeaderRegexp(`Accept`, `^text/html`)"
+      service: frontend-service
+      entryPoints:
+        - web
+      priority: 200  # 高于 Agent 路由(100)，确保浏览器刷新走前端
+
+    # 前端兜底路由（静态资源等）
     frontend-router:
       rule: "PathPrefix(`/`)"
       service: frontend-service

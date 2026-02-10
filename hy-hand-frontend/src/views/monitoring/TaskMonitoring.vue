@@ -55,7 +55,7 @@
       <el-tabs v-model="activeTab">
         <!-- 基本信息 -->
         <el-tab-pane label="基本信息" name="basic">
-          <el-descriptions v-if="currentTask" :column="2" border>
+          <el-descriptions v-if="currentTask" :column="isMobile ? 1 : 2" border>
             <el-descriptions-item label="任务 ID">{{ currentTask.id }}</el-descriptions-item>
             <el-descriptions-item label="任务名称">{{ currentTask.name }}</el-descriptions-item>
             <el-descriptions-item label="状态">
@@ -153,6 +153,10 @@ import { ElMessage } from 'element-plus'
 import dayjs from 'dayjs'
 import { monitoringApi } from '@/api/monitoring'
 import type { TaskExecution, AgentCall, LLMCall } from '@/types'
+
+// 移动端检测
+const isMobile = ref(window.innerWidth <= 768)
+const onResize = () => { isMobile.value = window.innerWidth <= 768 }
 
 // 数据
 const tasks = ref<TaskExecution[]>([])
@@ -301,6 +305,7 @@ const handleVisibilityChange = () => {
 onMounted(() => {
   loadTasks()
   startPolling()
+  window.addEventListener('resize', onResize)
   document.addEventListener('visibilitychange', handleVisibilityChange)
 })
 
@@ -316,6 +321,7 @@ onDeactivated(() => {
 
 onUnmounted(() => {
   stopPolling()
+  window.removeEventListener('resize', onResize)
   document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
 </script>
@@ -339,5 +345,27 @@ pre {
   border-radius: 4px;
   font-family: 'Courier New', Courier, monospace;
   line-height: 1.5;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+/* 移动端适配 */
+@media screen and (max-width: 768px) {
+  .toolbar-card :deep(.el-card__body) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .toolbar-card :deep(.el-select) {
+    width: 100% !important;
+    margin-right: 0 !important;
+  }
+
+  .table-card {
+    height: auto;
+    max-height: calc(100vh - 200px);
+    overflow: auto;
+  }
 }
 </style>

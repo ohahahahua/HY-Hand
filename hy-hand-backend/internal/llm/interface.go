@@ -75,6 +75,17 @@ type ToolCapableClient interface {
 	SupportsTools() bool
 }
 
+// StreamToolCapableClient 支持流式 + 工具调用的 LLM 客户端
+// 实现此接口后，ExecuteChat 会自动使用流式调用，逐 token 推送给前端
+type StreamToolCapableClient interface {
+	ToolCapableClient
+
+	// ChatWithToolsStream 流式带工具聊天
+	// 每收到一个内容 token 立即调用 onToken 回调
+	// 返回完整的 Response（含累积的 tool_calls）供后续循环使用
+	ChatWithToolsStream(ctx context.Context, messages []Message, tools []Tool, options *Options, onToken func(token string)) (*Response, error)
+}
+
 // Options 调用选项
 type Options struct {
 	Model       string

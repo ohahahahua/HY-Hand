@@ -149,10 +149,11 @@ func (m *Manager) StartAgent(ctx context.Context, config *AgentContainerConfig) 
 			},
 		},
 		&container.HostConfig{
+			// 容器退出后自动删除（与重启策略互斥）
+			AutoRemove: true,
 			// 不绑定外部端口，只在 Docker 网络内部通信
 			RestartPolicy: container.RestartPolicy{
-				Name:              container.RestartPolicyOnFailure,
-				MaximumRetryCount: 3, // 最多重试 3 次，避免主服务挂掉时无限重启
+				Name: container.RestartPolicyDisabled,
 			},
 		},
 		&network.NetworkingConfig{

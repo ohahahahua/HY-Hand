@@ -51,23 +51,74 @@ func NewService(
 		logger.Info("Container manager initialized")
 	}
 	
-	// 服务启动时，重置所有 running 状态的 Agent 为 stopped
-	// 防止服务重启后状态不同步
-	s.resetRunningAgents()
+	// 服务启动时，检查所有标记为 running 的 Agent 健康状态：
+	// - 如果容器不健康：
+	//   - 普通 Agent：标记为 stopped
+	//   - 系统 Agent：尝试自动重启一次，失败则标记为 stopped
+	// - 如果 Docker 客户端不可用：保持原有行为，将 running 全部置为 stopped
+	s.reconcileAgentsOnStartup(context.Background())
 	
 	return s
 }
 
-// resetRunningAgents 重置所有运行中的 Agent 状态为 stopped
-func (s *Service) resetRunningAgents() {
-	result := s.db.Model(&models.Agent{}).
-		Where("status = ?", "running").
-		Update("status", "stopped")
-	
-	if result.Error != nil {
-		s.logger.Warn("Failed to reset running agents: %v", result.Error)
-	} else if result.RowsAffected > 0 {
-		s.logger.Info("Reset %d running agents to stopped on startup", result.RowsAffected)
+// reconcileAgentsOnStartup 在服务启动时对 Agent 状态进行校正
+// 1. 对所有标记为 running 的 Agent 做健康检查
+// 2. 不健康的普通 Agent 标记为 stopped
+// 3. 不健康的系统 Agent 尝试自动重启一次，失败则标记为 stopped
+// 4. 如果容器管理器不可用，则退回到全部置为 stopped 的安全策略
+func (s *Service) reconcileAgentsOnStartup(ctx context.Context) {
+	// 如果容器管理器不可用，无法做健康检查，退回到原有行为
+	if s.containerManager == nil {
+		result := s.db.Model(&models.Agent{}).
+			Where("status = ?", "running").
+			Update("status", "stopped")
+
+		if result.Error != nil {
+			s.logger.Warn("Failed to reset running agents (no container manager): %v", result.Error)
+		} else if result.RowsAffected > 0 {
+			s.logger.Info("Reset %d running agents to stopped on startup (no container manager)", result.RowsAffected)
+		}
+		return
+	}
+
+	var runningAgents []models.Agent
+	if err := s.db.Where("status = ?", "running").Find(&runningAgents).Error; err != nil {
+		s.logger.Warn("Failed to query running agents on startup: %v", err)
+		return
+	}
+
+	if len(runningAgents) == 0 {
+		s.logger.Info("No running agents found on startup, nothing to reconcile")
+		return
+	}
+
+	s.logger.Info("Reconciling %d running agent(s) on startup", len(runningAgents))
+
+	for _, ag := range runningAgents {
+		status, err := s.containerManager.GetAgentStatus(ctx, ag.ID)
+		healthy := (err == nil && status == "running")
+
+		if healthy {
+			s.logger.Info("Agent %s (%s) is healthy (container status=%s), keep running", ag.ID, ag.Name, status)
+			continue
+		}
+
+		// 容器不健康
+		if ag.IsSystem {
+			s.logger.Warn("System agent %s (%s) is unhealthy (container status=%s, err=%v), trying to auto-start once", ag.ID, ag.Name, status, err)
+			if err := s.startAgentInContainer(ctx, &ag); err != nil {
+				s.logger.Error("Failed to auto-start system agent %s (%s): %v", ag.ID, ag.Name, err)
+				// 自动启动失败，则标记为 stopped
+				s.MarkAgentStopped(ag.ID)
+			} else {
+				s.logger.Info("System agent %s (%s) auto-started successfully on startup", ag.ID, ag.Name)
+			}
+			continue
+		}
+
+		// 普通 Agent：不健康则标记为 stopped
+		s.logger.Info("Agent %s (%s) is unhealthy (container status=%s, err=%v), marking as stopped", ag.ID, ag.Name, status, err)
+		s.MarkAgentStopped(ag.ID)
 	}
 }
 
@@ -130,7 +181,17 @@ func (s *Service) StartAgent(ctx context.Context, id string) error {
 	if err != nil {
 		return fmt.Errorf("failed to get agent config: %w", err)
 	}
-	
+
+	// 如果对应容器已经在运行，直接同步数据库状态为 running，避免状态不一致
+	if status, err := s.containerManager.GetAgentStatus(ctx, id); err == nil && status == "running" {
+		s.logger.Info("Agent container already running for %s, syncing status to 'running'", id)
+		agentConfig.Status = "running"
+		if err := s.UpdateAgent(agentConfig); err != nil {
+			s.logger.Warn("Failed to sync agent status in database: %v", err)
+		}
+		return nil
+	}
+
 	return s.startAgentInContainer(ctx, agentConfig)
 }
 
@@ -284,6 +345,39 @@ func (s *Service) ListAgentContainers(ctx context.Context) ([]container.AgentCon
 		return nil, fmt.Errorf("container manager not available")
 	}
 	return s.containerManager.ListAgentContainers(ctx)
+}
+
+// AutoStartSystemAgents 自动启动所有系统 Agent
+// 在服务启动后调用，让系统 Agent 自动上线
+func (s *Service) AutoStartSystemAgents(ctx context.Context) {
+	var systemAgents []models.Agent
+	if err := s.db.Where("is_system = ?", true).Find(&systemAgents).Error; err != nil {
+		s.logger.Warn("Failed to query system agents for auto-start: %v", err)
+		return
+	}
+
+	if len(systemAgents) == 0 {
+		s.logger.Info("No system agents found for auto-start")
+		return
+	}
+
+	s.logger.Info("Auto-starting %d system agent(s)...", len(systemAgents))
+
+	for _, agent := range systemAgents {
+		// 检查是否配置了 LLM（没有 LLM 配置的系统 Agent 无法正常工作，跳过）
+		llmConfigID := getString(agent.Config, "llm_config_id")
+		if llmConfigID == "" {
+			s.logger.Warn("System agent %s (%s) has no LLM config, skipping auto-start", agent.Name, agent.ID)
+			continue
+		}
+
+		s.logger.Info("Auto-starting system agent: %s (%s)", agent.Name, agent.ID)
+		if err := s.StartAgent(ctx, agent.ID); err != nil {
+			s.logger.Error("Failed to auto-start system agent %s: %v", agent.ID, err)
+		} else {
+			s.logger.Info("System agent %s auto-started successfully", agent.ID)
+		}
+	}
 }
 
 // Close 关闭服务，清理资源

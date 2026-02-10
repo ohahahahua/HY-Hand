@@ -69,10 +69,12 @@ export interface LLMProvider {
 export interface MCPServer {
   id: string
   name: string
+  description?: string
   url: string
   type: string
   config: Record<string, any>
   status: string
+  enabled?: boolean
   created_at: string
   updated_at: string
 }
@@ -81,6 +83,24 @@ export interface MCPBinding {
   agent_id: string
   mcp_server_id: string
   priority: number
+  config: Record<string, any>
+}
+
+// MCP 工具信息
+export interface MCPToolInfo {
+  name: string
+  description: string
+  inputSchema: Record<string, any>
+}
+
+// 从 URL 解析的 MCP Server 信息
+export interface ParsedMCPServer {
+  name: string
+  description: string
+  version: string
+  url: string
+  type: string
+  tools: MCPToolInfo[]
   config: Record<string, any>
 }
 

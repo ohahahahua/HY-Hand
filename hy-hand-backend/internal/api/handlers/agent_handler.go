@@ -13,11 +13,15 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/hy-hand/backend/internal/a2a"
 	"github.com/hy-hand/backend/internal/agent"
+	"github.com/hy-hand/backend/internal/chat"
 	"github.com/hy-hand/backend/internal/database/models"
 	"github.com/hy-hand/backend/internal/llm"
 	"github.com/hy-hand/backend/internal/llm/capabilities"
+	"github.com/hy-hand/backend/internal/mcp"
 	"github.com/hy-hand/backend/internal/registry"
+	"github.com/hy-hand/backend/pkg/logger"
 )
 
 // AgentHandler Agent 管理处理器
@@ -25,23 +29,18 @@ type AgentHandler struct {
 	agentService    *agent.Service
 	llmService      *llm.ConfigService
 	registryService *registry.Service
-	httpClient      *http.Client
+	mcpService      *mcp.Service
+	logger          logger.Logger
 }
 
 // NewAgentHandler 创建 Agent 处理器
-func NewAgentHandler(agentService *agent.Service, llmService *llm.ConfigService, registryService *registry.Service) *AgentHandler {
-	// 创建不使用系统代理的 HTTP 客户端（用于内部 Agent 通信）
-	transport := &http.Transport{
-		Proxy: nil, // 不使用代理
-	}
+func NewAgentHandler(agentService *agent.Service, llmService *llm.ConfigService, registryService *registry.Service, mcpService *mcp.Service) *AgentHandler {
 	return &AgentHandler{
 		agentService:    agentService,
 		llmService:      llmService,
 		registryService: registryService,
-		httpClient: &http.Client{
-			Timeout:   60 * time.Second,
-			Transport: transport,
-		},
+		mcpService:      mcpService,
+		logger:          logger.NewLogger("info"),
 	}
 }
 
@@ -223,13 +222,29 @@ func (h *AgentHandler) ExecuteTask(c *gin.Context) {
 
 // AgentBootstrapResponse Agent 启动配置响应
 type AgentBootstrapResponse struct {
-	ID          string                 `json:"id"`
+	ID          string                    `json:"id"`
+	Name        string                    `json:"name"`
+	Description string                    `json:"description"`
+	Type        string                    `json:"type"`
+	Status      string                    `json:"status"`
+	Config      map[string]interface{}    `json:"config"`
+	LLMConfig   *llm.ClientConfig         `json:"llm_config,omitempty"`
+	MCPServers  []MCPServerBootstrapInfo  `json:"mcp_servers,omitempty"`
+}
+
+// MCPServerBootstrapInfo Agent 启动时下发的 MCP Server 信息
+type MCPServerBootstrapInfo struct {
+	ID    string                  `json:"id"`
+	Name  string                  `json:"name"`
+	URL   string                  `json:"url"`
+	Tools []MCPToolBootstrapInfo  `json:"tools"`
+}
+
+// MCPToolBootstrapInfo MCP 工具信息（从 MCP Server config 中提取）
+type MCPToolBootstrapInfo struct {
 	Name        string                 `json:"name"`
 	Description string                 `json:"description"`
-	Type        string                 `json:"type"`
-	Status      string                 `json:"status"`
-	Config      map[string]interface{} `json:"config"`
-	LLMConfig   *llm.ClientConfig      `json:"llm_config,omitempty"`
+	InputSchema map[string]interface{} `json:"inputSchema"`
 }
 
 // GetAgentBootstrap 获取 Agent 启动配置（供容器启动时调用）
@@ -285,6 +300,36 @@ func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
 			}
 		}
 	}
+
+	// 获取 Agent 绑定的 MCP Server 及其工具列表
+	if h.mcpService != nil {
+		mcpServers, err := h.mcpService.GetAgentMCPServers(id)
+		if err == nil && len(mcpServers) > 0 {
+			var mcpInfos []MCPServerBootstrapInfo
+			for _, srv := range mcpServers {
+				if !srv.Enabled {
+					continue
+				}
+				info := MCPServerBootstrapInfo{
+					ID:   srv.ID,
+					Name: srv.Name,
+					URL:  srv.URL,
+				}
+				// 从 config.tools 提取工具列表
+				if srv.Config != nil {
+					if toolsRaw, ok := srv.Config["tools"]; ok {
+						toolsJSON, _ := json.Marshal(toolsRaw)
+						var tools []MCPToolBootstrapInfo
+						if json.Unmarshal(toolsJSON, &tools) == nil {
+							info.Tools = tools
+						}
+					}
+				}
+				mcpInfos = append(mcpInfos, info)
+			}
+			response.MCPServers = mcpInfos
+		}
+	}
 	
 	c.JSON(http.StatusOK, gin.H{"data": response})
 }
@@ -295,204 +340,174 @@ type TestChatRequest struct {
 	LLMConfigID    string                   `json:"llm_config_id" binding:"required"`
 	SystemPrompt   string                   `json:"system_prompt"`
 	CallableAgents []map[string]interface{} `json:"callable_agents"` // 可调用的 Agent 列表
+	Stream         *bool                    `json:"stream"`          // 是否使用 SSE 流式输出，默认 true
 }
 
 // TestChat 测试对话（不需要启动 Agent）
+// 使用与已上线 Agent 相同的核心执行逻辑
+// 调用其他 Agent 时只允许调用已上线的 Agent（通过 A2A）
 func (h *AgentHandler) TestChat(c *gin.Context) {
+	agentID := c.Param("id")
+
 	var req TestChatRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	
+
 	// 创建 LLM 客户端
 	llmClient, err := h.llmService.CreateClientFromConfig(req.LLMConfigID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create LLM client: " + err.Error()})
 		return
 	}
-	
-	// 构建增强的 System Prompt（包含可调用 Agent 信息）
-	enhancedPrompt := buildEnhancedSystemPrompt(req.SystemPrompt, req.CallableAgents)
-	
-	// 构建消息
-	messages := []llm.Message{}
-	if enhancedPrompt != "" {
-		messages = append(messages, llm.Message{
-			Role:    "system",
-			Content: enhancedPrompt,
-		})
+
+	// 构建统一配置
+	cfg := &chat.ChatConfig{
+		LLMClient:      llmClient,
+		SystemPrompt:   req.SystemPrompt,
+		CallableAgents: chat.CallableAgentsFromMaps(req.CallableAgents),
+		CallAgentFn:    h.callAgentViaA2A,
+		Logger:         h.logger,
 	}
-	messages = append(messages, llm.Message{
-		Role:    "user",
-		Content: req.Message,
-	})
-	
-	// 调用 LLM
-	response, err := llmClient.Chat(context.Background(), messages, &llm.Options{})
+
+	// 加载 Agent 绑定的 MCP Server 及其工具
+	mcpTools, mcpClients := h.loadMCPToolsForAgent(agentID)
+	if len(mcpTools) > 0 {
+		cfg.MCPTools = mcpTools
+		cfg.CallMCPToolFn = func(ctx context.Context, serverURL, toolName string, arguments map[string]interface{}) (string, error) {
+			client, ok := mcpClients[serverURL]
+			if !ok {
+				return "", fmt.Errorf("MCP client not found for server: %s", serverURL)
+			}
+			result, callErr := client.CallTool(toolName, arguments)
+			if callErr != nil {
+				return "", fmt.Errorf("MCP tool '%s' failed: %w", toolName, callErr)
+			}
+			return mcp.CallToolResultToString(result), nil
+		}
+		h.logger.Info("TestChat: MCP tools loaded for agent %s: %d tools from %d servers", agentID, len(mcpTools), len(mcpClients))
+	}
+
+	// 默认流式，只有明确传 stream=false 才走非流式
+	useStream := req.Stream == nil || *req.Stream
+	if useStream {
+		// SSE 流式响应
+		c.Header("Content-Type", "text/event-stream")
+		c.Header("Cache-Control", "no-cache")
+		c.Header("Connection", "keep-alive")
+		c.Header("X-Accel-Buffering", "no")
+		chat.ExecuteChatSSE(c.Request.Context(), cfg, req.Message, c.Writer)
+		return
+	}
+
+	result, err := chat.ExecuteChat(c.Request.Context(), cfg, req.Message)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "LLM call failed: " + err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	
-	llmOutput := response.Message.Content
-	
-	// 尝试解析 Agent 调用请求
-	agentCall := parseAgentCallRequest(llmOutput)
-	if agentCall != nil && agentCall.Action == "call_agent" {
-		// 在测试模式下，返回模拟的调用结果
-		c.JSON(http.StatusOK, gin.H{
-			"message": fmt.Sprintf("【测试模式】LLM 请求调用 Agent:\n- Agent ID: %s\n- 消息: %s\n\n注意：测试模式下不会真正执行 Agent 调用。请上线 Agent 后进行实际测试。", 
-				agentCall.AgentID, agentCall.Message),
-		})
-		return
-	}
-	
-	// 如果是 respond 动作，提取响应
-	if agentCall != nil && agentCall.Action == "respond" {
-		c.JSON(http.StatusOK, gin.H{
-			"message": agentCall.Response,
-		})
-		return
-	}
-	
-	// 直接返回 LLM 输出
+
 	c.JSON(http.StatusOK, gin.H{
-		"message": llmOutput,
+		"message": result.Response,
+		"steps":   result.Steps,
 	})
 }
 
-// buildEnhancedSystemPrompt 构建包含可调用 Agent 信息的 System Prompt
-func buildEnhancedSystemPrompt(basePrompt string, callableAgents []map[string]interface{}) string {
-	if basePrompt == "" {
-		basePrompt = "You are a helpful assistant."
+// loadMCPToolsForAgent 加载 Agent 绑定的 MCP Server 工具列表
+// 对每个绑定的 MCP Server 实时调用 initialize + tools/list 获取最新工具
+// 返回工具引用列表和客户端映射（供后续 tools/call 使用）
+func (h *AgentHandler) loadMCPToolsForAgent(agentID string) ([]chat.MCPToolRef, map[string]*mcp.MCPClient) {
+	if h.mcpService == nil {
+		return nil, nil
 	}
-	
-	if len(callableAgents) == 0 {
-		return basePrompt
+
+	servers, err := h.mcpService.GetAgentMCPServers(agentID)
+	if err != nil || len(servers) == 0 {
+		return nil, nil
 	}
-	
-	// 构建 Agent 列表
-	agentListStr := ""
-	for _, agent := range callableAgents {
-		name, _ := agent["name"].(string)
-		id, _ := agent["id"].(string)
-		desc, _ := agent["description"].(string)
-		if name == "" {
+
+	var mcpTools []chat.MCPToolRef
+	mcpClients := make(map[string]*mcp.MCPClient)
+
+	for _, srv := range servers {
+		if !srv.Enabled || srv.URL == "" {
 			continue
 		}
-		agentListStr += fmt.Sprintf("- **%s** (ID: %s): %s\n", name, id, desc)
-	}
-	
-	if agentListStr == "" {
-		return basePrompt
-	}
-	
-	return fmt.Sprintf(`%s
 
-## 可调用的 Agent (A2A 协议)
-
-你可以调用以下 Agent 来协助完成任务：
-
-%s
-当用户询问你能调用哪些 Agent 时，请直接列出上面的 Agent 信息。
-
-### 如何调用 Agent
-
-当你需要其他 Agent 协助时，请使用以下 JSON 格式回复：
-
-`+"```json"+`
-{
-  "action": "call_agent",
-  "agent_id": "<agent_id>",
-  "message": "<要发送的消息>"
-}
-`+"```"+`
-
-### 如何直接回复
-
-当你有最终答案时：
-
-`+"```json"+`
-{
-  "action": "respond",
-  "response": "<你的回复>"
-}
-`+"```"+`
-
-如果不需要调用其他 Agent，也可以直接回复，不使用 JSON 格式。
-`, basePrompt, agentListStr)
-}
-
-// AgentCallRequest LLM 输出的 Agent 调用请求
-type AgentCallRequest struct {
-	Action   string `json:"action"`
-	AgentID  string `json:"agent_id"`
-	Message  string `json:"message"`
-	Response string `json:"response"`
-}
-
-// parseAgentCallRequest 解析 Agent 调用请求
-func parseAgentCallRequest(output string) *AgentCallRequest {
-	var request AgentCallRequest
-	
-	// 尝试直接解析 JSON
-	if err := json.Unmarshal([]byte(output), &request); err == nil {
-		if request.Action != "" {
-			return &request
-		}
-	}
-	
-	// 从 markdown 代码块中提取 JSON
-	jsonStr := extractJSONFromMarkdown(output)
-	if jsonStr != "" {
-		if err := json.Unmarshal([]byte(jsonStr), &request); err == nil {
-			if request.Action != "" {
-				return &request
+		// 创建客户端并实时获取工具列表
+		client := mcp.NewMCPClientWithTimeout(srv.URL, 30*time.Second)
+		tools, listErr := client.ListTools()
+		if listErr != nil {
+			h.logger.Error("TestChat: Failed to list tools from MCP Server '%s' (%s): %v", srv.Name, srv.URL, listErr)
+			// 回退：尝试从数据库缓存的 Config["tools"] 加载
+			tools = h.extractToolsFromConfig(srv.Config)
+			if len(tools) == 0 {
+				continue
 			}
+			h.logger.Info("TestChat: Fallback to cached tools for '%s': %d tools", srv.Name, len(tools))
+			// 即使用缓存工具，也需要客户端来执行 tools/call
+			client = mcp.NewMCPClientWithTimeout(srv.URL, 60*time.Second)
 		}
+
+		mcpClients[srv.URL] = client
+
+		for _, tool := range tools {
+			mcpTools = append(mcpTools, chat.MCPToolRef{
+				ServerURL:   srv.URL,
+				ServerName:  srv.Name,
+				ToolName:    tool.Name,
+				LLMToolName: tool.Name,
+				Description: tool.Description,
+				InputSchema: tool.InputSchema,
+			})
+		}
+
+		h.logger.Info("TestChat: MCP Server '%s' loaded: %d tools", srv.Name, len(tools))
 	}
-	
-	return nil
+
+	return mcpTools, mcpClients
 }
 
-// extractJSONFromMarkdown 从 markdown 中提取 JSON
-func extractJSONFromMarkdown(text string) string {
-	// 查找 ```json 或 ``` 开始
-	start := -1
-	jsonStart := "```json"
-	for i := 0; i <= len(text)-len(jsonStart); i++ {
-		if text[i:i+len(jsonStart)] == jsonStart {
-			start = i + len(jsonStart)
-			break
-		}
+// extractToolsFromConfig 从 MCP Server 的 Config JSONB 中提取缓存的工具列表
+func (h *AgentHandler) extractToolsFromConfig(config models.JSONB) []mcp.ToolInfo {
+	if config == nil {
+		return nil
 	}
-	if start == -1 {
-		for i := 0; i <= len(text)-3; i++ {
-			if text[i:i+3] == "```" {
-				start = i + 3
-				break
-			}
-		}
+	toolsRaw, ok := config["tools"]
+	if !ok {
+		return nil
 	}
-	if start == -1 {
-		return ""
+	toolsJSON, err := json.Marshal(toolsRaw)
+	if err != nil {
+		return nil
+	}
+	var tools []mcp.ToolInfo
+	if json.Unmarshal(toolsJSON, &tools) != nil {
+		return nil
+	}
+	return tools
+}
+
+// callAgentViaA2A 通过 A2A 调用已上线的 Agent（供核心执行函数使用）
+func (h *AgentHandler) callAgentViaA2A(ctx context.Context, agentID, message string) (string, error) {
+	if agentID == "" {
+		return "", fmt.Errorf("agent_id is empty")
 	}
 
-	// 跳过换行
-	for start < len(text) && (text[start] == '\n' || text[start] == '\r') {
-		start++
+	// 只允许调用已上线的 Agent
+	agentCard, err := h.registryService.GetAgent(agentID)
+	if err != nil || agentCard == nil || agentCard.Endpoint == "" {
+		return "", fmt.Errorf("agent '%s' is not running or not registered", agentID)
 	}
 
-	// 查找结束的 ```
-	remaining := text[start:]
-	for i := 0; i <= len(remaining)-3; i++ {
-		if remaining[i:i+3] == "```" {
-			return text[start : start+i]
-		}
+	log.Printf("[CallAgent] Agent %s is running, calling via A2A: %s", agentID, agentCard.Endpoint)
+	a2aURL := strings.TrimRight(agentCard.Endpoint, "/") + "/a2a"
+	result, err := a2a.CallAgent(ctx, a2aURL, message, h.logger)
+	if err != nil {
+		return "", fmt.Errorf("failed to call agent via A2A: %w", err)
 	}
 
-	return ""
+	return result, nil
 }
 
 // ExportAgents 导出所有 Agent
@@ -775,18 +790,26 @@ func (h *AgentHandler) ExtractCapabilities(c *gin.Context) {
 		return
 	}
 
-	// 构建请求到 Agent 服务
-	agentReqBody := map[string]interface{}{
-		"message": "以下是需要分析的系统提示词：\n\n" + req.SystemPrompt,
-	}
-	reqBytes, _ := json.Marshal(agentReqBody)
+	// 直接调用 Agent 的 /api/chat 接口
+	message := "以下是需要分析的系统提示词：\n\n" + req.SystemPrompt
+	log.Printf("[ExtractCapabilities] Calling agent %s via /api/chat: %s", agentCard.ID, agentCard.Endpoint)
 
-	// 调用 Agent 服务的 chat 接口
-	log.Printf("[ExtractCapabilities] AgentCard.Endpoint: %s", agentCard.Endpoint)
-	agentURL := fmt.Sprintf("%s/api/chat", agentCard.Endpoint)
-	log.Printf("[ExtractCapabilities] Final request URL: %s", agentURL)
+	chatURL := strings.TrimRight(agentCard.Endpoint, "/") + "/api/chat"
 	
-	httpReq, err := http.NewRequestWithContext(c.Request.Context(), "POST", agentURL, bytes.NewReader(reqBytes))
+	// 构造请求体
+	requestBody := map[string]interface{}{
+		"message": message,
+		"stream":  false,
+	}
+	bodyBytes, err := json.Marshal(requestBody)
+	if err != nil {
+		log.Printf("[ExtractCapabilities] Failed to marshal request: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to prepare request: " + err.Error()})
+		return
+	}
+
+	// 发送 HTTP POST 请求
+	httpReq, err := http.NewRequestWithContext(c.Request.Context(), "POST", chatURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		log.Printf("[ExtractCapabilities] Failed to create request: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create request: " + err.Error()})
@@ -794,7 +817,8 @@ func (h *AgentHandler) ExtractCapabilities(c *gin.Context) {
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := h.httpClient.Do(httpReq)
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Do(httpReq)
 	if err != nil {
 		log.Printf("[ExtractCapabilities] Failed to call agent: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to call agent: " + err.Error()})
@@ -802,42 +826,28 @@ func (h *AgentHandler) ExtractCapabilities(c *gin.Context) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		log.Printf("[ExtractCapabilities] Failed to read response: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read response: " + err.Error()})
-		return
-	}
-
-	log.Printf("[ExtractCapabilities] Agent response status: %d, body: %s", resp.StatusCode, string(body))
-
 	if resp.StatusCode != http.StatusOK {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error":   "Agent 返回错误",
-			"code":    "AGENT_ERROR",
-			"message": string(body),
-		})
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		log.Printf("[ExtractCapabilities] Agent returned error: %s", string(bodyBytes))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Agent call failed: " + string(bodyBytes)})
 		return
 	}
 
-	// 解析 Agent 响应
-	var agentResp struct {
+	// 解析响应
+	var chatResult struct {
 		Response string `json:"response"`
-		Error    string `json:"error"`
 	}
-	if err := json.Unmarshal(body, &agentResp); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to parse agent response: " + err.Error()})
+	if err := json.NewDecoder(resp.Body).Decode(&chatResult); err != nil {
+		log.Printf("[ExtractCapabilities] Failed to decode response: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to decode response: " + err.Error()})
 		return
 	}
 
-	if agentResp.Error != "" {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Agent error: " + agentResp.Error})
-		return
-	}
+	agentResponse := chatResult.Response
 
 	// 解析 Agent 返回的 JSON（能力列表）
 	var extractedCapabilities []ExtractedCapability
-	content := agentResp.Response
+	content := agentResponse
 
 	// 尝试提取 JSON 部分（处理可能的 markdown 代码块）
 	jsonContent := extractJSON(content)

@@ -1,6 +1,7 @@
 <template>
   <el-container class="main-layout">
-    <el-aside width="200px" class="sidebar">
+    <!-- 桌面端侧边栏 -->
+    <el-aside v-if="!isMobile" width="200px" class="sidebar">
       <div class="logo">
         <h2>HY-Hand</h2>
         <p>Agent 管理平台</p>
@@ -24,19 +25,58 @@
       </el-menu>
     </el-aside>
 
+    <!-- 移动端抽屉菜单 -->
+    <el-drawer
+      v-if="isMobile"
+      v-model="drawerVisible"
+      direction="ltr"
+      :size="260"
+      :with-header="false"
+      class="mobile-drawer"
+    >
+      <div class="sidebar mobile-sidebar">
+        <div class="logo">
+          <h2>HY-Hand</h2>
+          <p>Agent 管理平台</p>
+        </div>
+        <el-menu
+          :default-active="activeMenu"
+          :router="true"
+          background-color="#001529"
+          text-color="#fff"
+          active-text-color="#1890ff"
+          @select="drawerVisible = false"
+        >
+          <el-menu-item
+            v-for="route in menuRoutes"
+            :key="route.path"
+            :index="route.path"
+            :route="route.path"
+          >
+            <el-icon><component :is="route.meta?.icon" /></el-icon>
+            <span>{{ route.meta?.title }}</span>
+          </el-menu-item>
+        </el-menu>
+      </div>
+    </el-drawer>
+
     <el-container>
       <el-header class="header">
         <div class="header-left">
+          <!-- 移动端汉堡菜单按钮 -->
+          <el-button v-if="isMobile" text class="menu-btn" @click="drawerVisible = true">
+            <el-icon :size="22"><Fold /></el-icon>
+          </el-button>
           <h3>{{ currentTitle }}</h3>
         </div>
         <div class="header-right">
           <el-button text @click="handleRefresh">
             <el-icon><Refresh /></el-icon>
-            刷新
+            <span class="btn-text">刷新</span>
           </el-button>
           <el-button text>
             <el-icon><User /></el-icon>
-            管理员
+            <span class="btn-text">管理员</span>
           </el-button>
         </div>
       </el-header>
@@ -53,11 +93,31 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 const route = useRoute()
 const router = useRouter()
+
+// 移动端检测
+const isMobile = ref(false)
+const drawerVisible = ref(false)
+
+const checkMobile = () => {
+  isMobile.value = window.innerWidth <= 768
+  if (!isMobile.value) {
+    drawerVisible.value = false
+  }
+}
+
+onMounted(() => {
+  checkMobile()
+  window.addEventListener('resize', checkMobile)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('resize', checkMobile)
+})
 
 // 菜单路由
 const menuRoutes = computed(() => {
@@ -88,6 +148,11 @@ const handleRefresh = () => {
 .sidebar {
   background-color: #001529;
   color: #fff;
+  height: 100%;
+}
+
+.mobile-sidebar {
+  height: 100vh;
 }
 
 .logo {
@@ -115,22 +180,68 @@ const handleRefresh = () => {
   background-color: #fff;
   border-bottom: 1px solid #f0f0f0;
   padding: 0 20px;
+  height: 56px;
+}
+
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .header-left h3 {
   margin: 0;
   font-size: 18px;
   color: #000000d9;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .header-right {
   display: flex;
   gap: 10px;
+  flex-shrink: 0;
+}
+
+.menu-btn {
+  padding: 4px;
+  margin-right: 4px;
 }
 
 .main-content {
   background-color: #f0f2f5;
   padding: 20px;
   overflow: auto;
+}
+
+/* 移动端样式 */
+@media screen and (max-width: 768px) {
+  .header {
+    padding: 0 12px;
+    height: 50px;
+  }
+
+  .header-left h3 {
+    font-size: 16px;
+  }
+
+  .main-content {
+    padding: 12px;
+  }
+
+  /* 移动端隐藏按钮文字，只显示图标 */
+  .btn-text {
+    display: none;
+  }
+}
+</style>
+
+<style>
+/* 移动端抽屉样式（需要全局生效） */
+.mobile-drawer .el-drawer__body {
+  padding: 0 !important;
+  background-color: #001529;
 }
 </style>

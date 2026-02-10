@@ -130,7 +130,7 @@
       <div v-if="currentTask" class="report-container">
         <!-- 元信息 -->
         <div class="report-meta">
-          <el-descriptions :column="4" border size="small">
+          <el-descriptions :column="isMobile ? 2 : 4" border size="small">
             <el-descriptions-item label="状态">
               <el-tag :type="getStatusType(currentTask.status)" size="small">
                 {{ getStatusText(currentTask.status) }}
@@ -191,6 +191,10 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { researchApi, type ResearchTask } from '@/api/research'
 import { llmApi } from '@/api/llm'
 import { marked } from 'marked'
+
+// 移动端检测
+const isMobile = ref(window.innerWidth <= 768)
+const onResize = () => { isMobile.value = window.innerWidth <= 768 }
 
 // 数据
 const tasks = ref<ResearchTask[]>([])
@@ -378,6 +382,7 @@ const getStatusText = (status: string) => {
 onMounted(() => {
   loadTasks()
   loadLLMConfigs()
+  window.addEventListener('resize', onResize)
   // 如果有进行中的任务，启动轮询
   if (tasks.value.some(t => t.status === 'in_progress' || t.status === 'pending')) {
     startPolling()
@@ -386,6 +391,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   stopPolling()
+  window.removeEventListener('resize', onResize)
 })
 </script>
 
@@ -400,6 +406,34 @@ onUnmounted(() => {
 
 .content-card {
   height: calc(100% - 100px);
+}
+
+/* 移动端适配 */
+@media screen and (max-width: 768px) {
+  .toolbar-card :deep(.el-card__body) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .content-card {
+    height: auto;
+    max-height: calc(100vh - 200px);
+    overflow: auto;
+  }
+
+  .report-container {
+    max-height: 60vh;
+  }
+
+  .report-meta :deep(.el-descriptions) {
+    --el-descriptions-table-border: 1px solid #ebeef5;
+  }
+
+  .report-content {
+    padding: 12px;
+    font-size: 14px;
+  }
 }
 
 .form-tip {

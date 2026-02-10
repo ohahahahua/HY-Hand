@@ -1,8 +1,8 @@
 <template>
   <div class="registry-monitor">
     <!-- 统计信息 -->
-    <el-row :gutter="20" class="stats-row">
-      <el-col :span="6">
+    <el-row :gutter="16" class="stats-row">
+      <el-col :xs="12" :sm="12" :md="6">
         <el-card class="stat-card">
           <el-statistic title="已注册 Agent" :value="stats.total_agents">
             <template #prefix>
@@ -11,7 +11,7 @@
           </el-statistic>
         </el-card>
       </el-col>
-      <el-col :span="6">
+      <el-col :xs="12" :sm="12" :md="6">
         <el-card class="stat-card">
           <el-statistic title="Agent 类型" :value="Object.keys(stats.by_type || {}).length">
             <template #prefix>
@@ -20,7 +20,7 @@
           </el-statistic>
         </el-card>
       </el-col>
-      <el-col :span="6">
+      <el-col :xs="12" :sm="12" :md="6">
         <el-card class="stat-card">
           <el-statistic title="运行中" :value="stats.by_status?.running || 0">
             <template #prefix>
@@ -29,7 +29,7 @@
           </el-statistic>
         </el-card>
       </el-col>
-      <el-col :span="6">
+      <el-col :xs="12" :sm="12" :md="6">
         <el-card class="stat-card">
           <el-statistic title="活跃路由" :value="routes.length">
             <template #prefix>
@@ -162,7 +162,7 @@
 
     <!-- Agent 详情对话框 -->
     <el-dialog v-model="detailDialogVisible" title="Agent 详情" width="800px">
-      <el-descriptions v-if="currentAgent" :column="2" border>
+      <el-descriptions v-if="currentAgent" :column="isMobile ? 1 : 2" border>
         <el-descriptions-item label="ID">{{ currentAgent.id }}</el-descriptions-item>
         <el-descriptions-item label="名称">{{ currentAgent.name }}</el-descriptions-item>
         <el-descriptions-item label="类型">{{ currentAgent.type }}</el-descriptions-item>
@@ -208,6 +208,10 @@ import { ElMessage } from 'element-plus'
 import { registryApi } from '@/api/registry'
 import { gatewayApi, traefikApi, type RouteEntry } from '@/api/gateway'
 import type { AgentCard, RegistryStats } from '@/types'
+
+// 移动端检测
+const isMobile = ref(window.innerWidth <= 768)
+const onResize = () => { isMobile.value = window.innerWidth <= 768 }
 
 // 数据
 const agents = ref<AgentCard[]>([])
@@ -339,6 +343,7 @@ const handleVisibilityChange = () => {
 onMounted(() => {
   loadData()
   startPolling()
+  window.addEventListener('resize', onResize)
   document.addEventListener('visibilitychange', handleVisibilityChange)
 })
 
@@ -354,6 +359,7 @@ onDeactivated(() => {
 
 onUnmounted(() => {
   stopPolling()
+  window.removeEventListener('resize', onResize)
   document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
 </script>
@@ -369,6 +375,7 @@ onUnmounted(() => {
 
 .stat-card {
   height: 100%;
+  margin-bottom: 12px;
 }
 
 .main-card {
@@ -395,6 +402,7 @@ onUnmounted(() => {
   padding: 2px 6px;
   border-radius: 4px;
   font-family: monospace;
+  word-break: break-all;
 }
 
 .route-info ul {
@@ -404,5 +412,23 @@ onUnmounted(() => {
 
 .route-info li {
   margin: 4px 0;
+}
+
+/* 移动端适配 */
+@media screen and (max-width: 768px) {
+  .main-card {
+    height: auto;
+    max-height: calc(100vh - 250px);
+    overflow: auto;
+  }
+
+  .toolbar {
+    flex-wrap: wrap;
+  }
+
+  .toolbar .el-input {
+    width: 100% !important;
+    margin-right: 0 !important;
+  }
 }
 </style>

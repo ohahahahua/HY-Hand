@@ -1,0 +1,26 @@
+{
+  "data": [
+    {
+      "api_key": "sk-518144340b4842029a13fb2822b95ad5",
+      "base_url": "",
+      "enabled": true,
+      "is_default": false,
+      "model": "qwen3-max-2026-01-23",
+      "name": "qwen",
+      "parameters": null,
+      "provider": "qwen"
+    },
+    {
+      "api_key": "AIzaSyAmkCRs9KRBKoBxjKFfDP7AxvEvvlRr_MI",
+      "base_url": "",
+      "enabled": true,
+      "is_default": false,
+      "model": "deep-research-pro-preview-12-2025",
+      "name": "Deepresearch",
+      "parameters": null,
+      "provider": "gemini-agent"
+    }
+  ],
+  "type": "llm_configs",
+  "version": "1.0"
+}

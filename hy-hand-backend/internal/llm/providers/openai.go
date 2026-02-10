@@ -1,12 +1,14 @@
 package providers
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/hy-hand/backend/internal/llm"
 )
@@ -248,6 +250,240 @@ func (c *OpenAIClient) ChatWithTools(ctx context.Context, messages []llm.Message
 // SupportsTools 是否支持工具调用
 func (c *OpenAIClient) SupportsTools() bool {
 	return true
+}
+
+// ChatWithToolsStream 流式带工具聊天（实现 StreamToolCapableClient 接口）
+// 每收到一个内容 token 立即调用 onToken；返回完整 Response（含 tool_calls）
+func (c *OpenAIClient) ChatWithToolsStream(ctx context.Context, messages []llm.Message, tools []llm.Tool, options *llm.Options, onToken func(token string)) (*llm.Response, error) {
+	// 转换消息格式（与 ChatWithTools 相同）
+	apiMessages := make([]map[string]interface{}, 0, len(messages))
+	for _, msg := range messages {
+		apiMsg := map[string]interface{}{
+			"role":    msg.Role,
+			"content": msg.Content,
+		}
+		if msg.Role == "tool" {
+			apiMsg["tool_call_id"] = msg.ToolCallID
+			apiMsg["name"] = msg.Name
+		}
+		if msg.Role == "assistant" && len(msg.ToolCalls) > 0 {
+			toolCalls := make([]map[string]interface{}, len(msg.ToolCalls))
+			for i, tc := range msg.ToolCalls {
+				toolCalls[i] = map[string]interface{}{
+					"id":   tc.ID,
+					"type": "function",
+					"function": map[string]interface{}{
+						"name":      tc.Name,
+						"arguments": tc.Arguments,
+					},
+				}
+			}
+			apiMsg["tool_calls"] = toolCalls
+		}
+		apiMessages = append(apiMessages, apiMsg)
+	}
+
+	// 转换工具格式
+	apiTools := make([]OpenAITool, len(tools))
+	for i, tool := range tools {
+		apiTools[i] = OpenAITool{
+			Type: "function",
+			Function: OpenAIFunction{
+				Name:        tool.Name,
+				Description: tool.Description,
+				Parameters:  tool.Parameters,
+			},
+		}
+	}
+
+	// 构建请求（stream: true）
+	reqBody := map[string]interface{}{
+		"model":    c.getModel(options),
+		"messages": apiMessages,
+		"tools":    apiTools,
+		"stream":   true,
+	}
+
+	if options != nil {
+		if options.Temperature > 0 {
+			reqBody["temperature"] = options.Temperature
+		}
+		if options.MaxTokens > 0 {
+			reqBody["max_tokens"] = options.MaxTokens
+		}
+		if options.TopP > 0 {
+			reqBody["top_p"] = options.TopP
+		}
+	}
+
+	jsonData, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/chat/completions", bytes.NewBuffer(jsonData))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("OpenAI API error: %s", string(body))
+	}
+
+	// 解析 SSE 流，累积完整响应
+	return c.parseStreamResponse(resp.Body, onToken)
+}
+
+// parseStreamResponse 解析 OpenAI SSE 流式响应
+func (c *OpenAIClient) parseStreamResponse(body io.Reader, onToken func(token string)) (*llm.Response, error) {
+	scanner := bufio.NewScanner(body)
+	// 增大缓冲区，防止大 JSON 行被截断
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	var contentBuilder strings.Builder
+	var role string
+	// tool calls 按 index 累积
+	toolCallMap := map[int]*openAIStreamToolCall{}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+
+		// 跳过空行和注释
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+
+		// SSE data 行
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		data := strings.TrimPrefix(line, "data: ")
+
+		// 流结束标记
+		if data == "[DONE]" {
+			break
+		}
+
+		var chunk openAIStreamChunk
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			continue // 跳过解析失败的行
+		}
+
+		if len(chunk.Choices) == 0 {
+			continue
+		}
+
+		delta := chunk.Choices[0].Delta
+
+		// 角色（通常第一个 chunk 才有）
+		if delta.Role != "" {
+			role = delta.Role
+		}
+
+		// 内容 token
+		if delta.Content != "" {
+			contentBuilder.WriteString(delta.Content)
+			if onToken != nil {
+				onToken(delta.Content)
+			}
+		}
+
+		// tool_calls 增量累积
+		for _, tc := range delta.ToolCalls {
+			existing, ok := toolCallMap[tc.Index]
+			if !ok {
+				existing = &openAIStreamToolCall{}
+				toolCallMap[tc.Index] = existing
+			}
+			if tc.ID != "" {
+				existing.ID = tc.ID
+			}
+			if tc.Type != "" {
+				existing.Type = tc.Type
+			}
+			if tc.Function.Name != "" {
+				existing.FuncName += tc.Function.Name
+			}
+			if tc.Function.Arguments != "" {
+				existing.FuncArgs += tc.Function.Arguments
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("stream read error: %w", err)
+	}
+
+	if role == "" {
+		role = "assistant"
+	}
+
+	// 组装 tool calls
+	var toolCalls []llm.ToolCall
+	for i := 0; i < len(toolCallMap); i++ {
+		tc, ok := toolCallMap[i]
+		if !ok {
+			continue
+		}
+		toolCalls = append(toolCalls, llm.ToolCall{
+			ID:        tc.ID,
+			Name:      tc.FuncName,
+			Arguments: tc.FuncArgs,
+		})
+	}
+
+	return &llm.Response{
+		Message: llm.Message{
+			Role:      role,
+			Content:   contentBuilder.String(),
+			ToolCalls: toolCalls,
+		},
+		ToolCalls: toolCalls,
+	}, nil
+}
+
+// ========== 流式响应结构 ==========
+
+// openAIStreamChunk SSE 流中的单个 chunk
+type openAIStreamChunk struct {
+	ID      string `json:"id"`
+	Choices []struct {
+		Index int `json:"index"`
+		Delta struct {
+			Role      string                    `json:"role,omitempty"`
+			Content   string                    `json:"content,omitempty"`
+			ToolCalls []openAIStreamToolCallDelta `json:"tool_calls,omitempty"`
+		} `json:"delta"`
+		FinishReason *string `json:"finish_reason"`
+	} `json:"choices"`
+}
+
+// openAIStreamToolCallDelta 流式 tool_call 增量
+type openAIStreamToolCallDelta struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id,omitempty"`
+	Type     string `json:"type,omitempty"`
+	Function struct {
+		Name      string `json:"name,omitempty"`
+		Arguments string `json:"arguments,omitempty"`
+	} `json:"function"`
+}
+
+// openAIStreamToolCall 累积的 tool_call
+type openAIStreamToolCall struct {
+	ID       string
+	Type     string
+	FuncName string
+	FuncArgs string
 }
 
 // GetModels 获取可用模型列表（调用 API）

@@ -5,16 +5,16 @@
       <div class="header-left">
         <el-button text @click="goBack">
           <el-icon><ArrowLeft /></el-icon>
-          返回
+          <span class="header-btn-text">返回</span>
         </el-button>
         <span class="agent-name">{{ agent?.name || '加载中...' }}</span>
         <el-tag v-if="agent?.status === 'running'" type="success" size="small">已上线</el-tag>
         <el-tag v-else type="info" size="small">未上线</el-tag>
       </div>
       <div class="header-right">
-        <el-button @click="handleSave" :loading="saving">
+        <el-button @click="handleSave" :loading="saving" size="default">
           <el-icon><Check /></el-icon>
-          保存配置
+          <span class="header-btn-text">保存配置</span>
         </el-button>
         <el-tooltip
           v-if="agent?.status !== 'running'"
@@ -27,9 +27,10 @@
             @click="handlePublish"
             :loading="publishing"
             :disabled="!canPublish"
+            size="default"
           >
             <el-icon><Upload /></el-icon>
-            上线
+            <span class="header-btn-text">上线</span>
           </el-button>
         </el-tooltip>
         <el-button
@@ -37,16 +38,31 @@
           type="warning"
           @click="handleOffline"
           :loading="publishing"
+          size="default"
         >
           <el-icon><Download /></el-icon>
-          下线
+          <span class="header-btn-text">下线</span>
         </el-button>
       </div>
     </div>
 
+    <!-- 移动端面板切换 -->
+    <div class="mobile-panel-tabs" v-if="isMobileView">
+      <el-radio-group v-model="activeMobilePanel" size="small">
+        <el-radio-button value="config">
+          <el-icon><Setting /></el-icon>
+          配置
+        </el-radio-button>
+        <el-radio-button value="debug">
+          <el-icon><ChatDotRound /></el-icon>
+          测试
+        </el-radio-button>
+      </el-radio-group>
+    </div>
+
     <div class="main-content">
       <!-- 左侧配置区 -->
-      <div class="config-panel">
+      <div class="config-panel" v-show="!isMobileView || activeMobilePanel === 'config'">
         <el-scrollbar>
           <div class="config-content">
             <!-- LLM 配置 -->
@@ -167,12 +183,12 @@
             <div class="config-section">
               <div class="section-title">
                 <el-icon><Connection /></el-icon>
-                工具绑定
+                MCP 工具绑定
                 <el-tag size="small" type="info" style="margin-left: 8px">
-                  {{ selectedTools.length }} 个工具
+                  {{ selectedTools.length }} 个 Server{{ boundToolsCount > 0 ? ` / ${boundToolsCount} 个工具` : '' }}
                 </el-tag>
               </div>
-              <!-- 已选择的工具摘要 -->
+              <!-- 已选择的 MCP Server 摘要 -->
               <div class="selection-summary" @click="showToolDialog = true">
                 <div class="summary-content">
                   <template v-if="selectedTools.length > 0">
@@ -190,7 +206,7 @@
                       </el-tag>
                     </div>
                   </template>
-                  <span v-else class="empty-text">点击配置工具绑定</span>
+                  <span v-else class="empty-text">点击绑定 MCP Server</span>
                 </div>
                 <el-button type="primary" link>
                   <el-icon><Setting /></el-icon>
@@ -239,7 +255,7 @@
       </div>
 
       <!-- 右侧对话测试区 -->
-      <div class="debug-panel">
+      <div class="debug-panel" v-show="!isMobileView || activeMobilePanel === 'debug'">
         <div class="debug-header">
           <span class="debug-title">
             <el-icon><ChatDotRound /></el-icon>
@@ -269,18 +285,62 @@
                   <el-icon v-else><Monitor /></el-icon>
                 </div>
                 <div class="message-content">
-                  <div class="message-text">{{ msg.content }}</div>
-                  <div class="message-time" v-if="msg.time">{{ msg.time }}</div>
-                </div>
-              </div>
-              <div v-if="chatLoading" class="message assistant">
-                <div class="message-avatar">
-                  <el-icon><Monitor /></el-icon>
-                </div>
-                <div class="message-content">
-                  <div class="typing-indicator">
+                  <!-- 主要内容（含流式 token 追加） -->
+                  <div class="message-text" v-if="msg.content">
+                    <MarkdownRenderer :content="msg.content" />
+                    <span v-if="msg.streaming" class="cursor-blink">|</span>
+                  </div>
+                  <!-- 流式中且还没有 content 时显示等待动画 -->
+                  <div v-if="msg.streaming && !msg.content && (!msg.steps || msg.steps.length === 0)" class="typing-indicator">
                     <span></span><span></span><span></span>
                   </div>
+                  <!-- 思考链 steps（折叠在一起） -->
+                  <details v-if="msg.steps && msg.steps.length > 0" class="message-steps-details" :open="false">
+                    <summary class="steps-summary">
+                      <span class="steps-icon">📋</span>
+                      <span class="steps-label">查看详细过程</span>
+                      <span class="steps-count">({{ msg.steps.length }} 步)</span>
+                    </summary>
+                    <div class="message-steps">
+                      <div
+                        v-for="(step, si) in buildDisplaySteps(msg.steps)"
+                        :key="si"
+                        class="step-item"
+                        :class="'step-' + step.type"
+                      >
+                        <template v-if="step.type === 'thinking'">
+                          <div class="step-header">
+                            <span class="step-icon">💭</span>
+                            <span class="step-label">思考过程</span>
+                          </div>
+                          <div class="step-content">
+                            <MarkdownRenderer :content="step.content || ''" />
+                          </div>
+                        </template>
+                        <template v-else-if="step.type === 'tool'">
+                          <div class="step-header">
+                            <span class="step-icon">🔌</span>
+                            <span class="step-label">调用 Agent：</span>
+                            <span class="step-text">{{ getToolAgentLabel(step) }}</span>
+                          </div>
+                          <div class="step-content">
+                            <div v-if="step.result?.content" class="step-subsection">
+                              <div class="step-subtitle">返回结果</div>
+                              <MarkdownRenderer :content="step.result?.content || ''" />
+                            </div>
+                            <div v-if="step.error?.error" class="step-subsection">
+                              <div class="step-subtitle">调用失败</div>
+                              <div class="step-text step-error">{{ step.error?.error }}</div>
+                            </div>
+                          </div>
+                        </template>
+                        <template v-else-if="step.type === 'conclusion'">
+                          <!-- conclusion 不单独展示，内容已经在 message-text 中 -->
+                        </template>
+                      </div>
+                    </div>
+                  </details>
+                  <div class="message-time" v-if="msg.time">{{ msg.time }}</div>
                 </div>
               </div>
             </div>
@@ -404,40 +464,50 @@
   <!-- 工具绑定配置对话框 -->
   <el-dialog
     v-model="showToolDialog"
-    title="配置工具绑定"
+    title="配置工具绑定（MCP Server）"
     width="650px"
   >
     <div class="dialog-tip">
       <el-icon><InfoFilled /></el-icon>
-      选择要绑定到此 Agent 的 MCP 工具
+      选择要绑定到此 Agent 的 MCP Server，Agent 将获得其提供的所有工具
     </div>
     <div class="dialog-grid" v-if="mcpServers.length > 0">
       <div
         v-for="server in mcpServers"
         :key="server.id"
         class="dialog-card"
-        :class="{ selected: selectedTools.includes(server.id) }"
-        @click="toggleTool(server.id)"
+        :class="{ selected: selectedTools.includes(server.id), disabled: !server.enabled }"
+        @click="server.enabled && toggleTool(server.id)"
       >
         <div class="dialog-card-icon tool">
           <el-icon><Connection /></el-icon>
         </div>
         <div class="dialog-card-info">
-          <div class="dialog-card-name">{{ server.name }}</div>
-          <div class="dialog-card-desc">{{ server.description || '无描述' }}</div>
+          <div class="dialog-card-name">
+            {{ server.name }}
+            <el-tag v-if="server.tools_count" size="small" type="info" style="margin-left: 6px;">
+              {{ server.tools_count }} 工具
+            </el-tag>
+          </div>
+          <div class="dialog-card-desc">{{ server.description || server.url || '无描述' }}</div>
+        </div>
+        <div class="dialog-card-status">
+          <el-tag v-if="!server.enabled" type="danger" size="small">离线</el-tag>
+          <el-tag v-else-if="server.source === 'push'" type="warning" size="small">外部</el-tag>
+          <el-tag v-else type="success" size="small">在线</el-tag>
         </div>
         <el-icon v-if="selectedTools.includes(server.id)" class="dialog-card-check">
           <CircleCheck />
         </el-icon>
       </div>
     </div>
-    <el-empty v-else description="暂无可用工具">
+    <el-empty v-else description="暂无可用的 MCP Server">
       <el-button size="small" @click="$router.push('/mcp'); showToolDialog = false">
         前往 MCP 管理
       </el-button>
     </el-empty>
     <template #footer>
-      <span class="dialog-footer-info">已选择 {{ selectedTools.length }} 个</span>
+      <span class="dialog-footer-info">已绑定 {{ selectedTools.length }} 个 MCP Server</span>
       <el-button @click="showToolDialog = false">关闭</el-button>
     </template>
   </el-dialog>
@@ -617,13 +687,19 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { agentApi } from '@/api/agent'
 import { llmApi } from '@/api/llm'
+import { http } from '@/api/request'
 import type { Agent, LLMConfig } from '@/types'
+import MarkdownRenderer from '@/components/MarkdownRenderer.vue'
 
 interface MCPServer {
   id: string
   name: string
   description: string
+  url: string
+  type: string
   enabled: boolean
+  tools_count: number
+  source: string
 }
 
 interface CallableAgentConfig {
@@ -632,15 +708,96 @@ interface CallableAgentConfig {
   description: string
 }
 
+interface ChatStep {
+  type: 'thinking' | 'token' | 'tool_call' | 'tool_result' | 'tool_error' | 'conclusion'
+  content?: string
+  agent_id?: string
+  tool_name?: string
+  arguments?: string
+  error?: string
+}
+
+interface ToolGroupStep {
+  type: 'tool'
+  call?: ChatStep
+  result?: ChatStep
+  error?: ChatStep
+}
+
+type DisplayStep = ChatStep | ToolGroupStep
+
 interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   time?: string
+  steps?: ChatStep[]        // 思考链 / 任务链
+  streaming?: boolean       // 是否正在流式接收
+}
+
+const resolveAgentName = (agentId?: string) => {
+  if (!agentId) return ''
+  const fromCallable = callableAgents.value.find(a => a.id === agentId)
+  if (fromCallable) return fromCallable.name
+  const fromAll = availableAgents.value.find(a => a.id === agentId)
+  if (fromAll) return fromAll.name
+  return agentId
+}
+
+const getToolAgentLabel = (step: ToolGroupStep) => {
+  // 优先用 tool_name，如果没有再用 agent_id 解析名字
+  if (step.call?.tool_name) {
+    return step.call.tool_name
+  }
+  if (step.call?.agent_id) {
+    return resolveAgentName(step.call.agent_id) || step.call.agent_id
+  }
+  return '未知 Agent'
+}
+
+const buildDisplaySteps = (steps?: ChatStep[]): DisplayStep[] => {
+  if (!steps || steps.length === 0) return []
+  const grouped: DisplayStep[] = []
+  let currentTool: ToolGroupStep | null = null
+
+  steps.forEach((step) => {
+    if (step.type === 'tool_call') {
+      currentTool = { type: 'tool', call: step }
+      grouped.push(currentTool)
+      return
+    }
+
+    if (step.type === 'tool_result' || step.type === 'tool_error') {
+      if (currentTool && !currentTool.result && !currentTool.error) {
+        if (step.type === 'tool_result') currentTool.result = step
+        if (step.type === 'tool_error') currentTool.error = step
+      } else {
+        grouped.push({
+          type: 'tool',
+          result: step.type === 'tool_result' ? step : undefined,
+          error: step.type === 'tool_error' ? step : undefined,
+        })
+      }
+      return
+    }
+
+    currentTool = null
+    grouped.push(step)
+  })
+
+  return grouped
 }
 
 const route = useRoute()
 const router = useRouter()
 const agentId = route.params.id as string
+
+// 移动端检测
+const isMobileView = ref(false)
+const activeMobilePanel = ref<'config' | 'debug'>('config')
+
+const checkMobileView = () => {
+  isMobileView.value = window.innerWidth <= 768
+}
 
 // 数据
 const loading = ref(true)
@@ -650,6 +807,12 @@ const agent = ref<Agent | null>(null)
 const llmConfigs = ref<LLMConfig[]>([])
 const mcpServers = ref<MCPServer[]>([])
 const selectedTools = ref<string[]>([])
+const boundToolsCount = computed(() => {
+  return selectedTools.value.reduce((sum, id) => {
+    const srv = mcpServers.value.find(s => s.id === id)
+    return sum + (srv?.tools_count ?? 0)
+  }, 0)
+})
 
 // 可调用的 Agent（A2A）
 const availableAgents = ref<Agent[]>([]) // 其他所有 Agent
@@ -752,10 +915,12 @@ const loadData = async () => {
   loading.value = true
   try {
     // 并行加载
-    const [agentData, llmData, allAgents] = await Promise.all([
+    const [agentData, llmData, allAgents, allMCPServers, boundMCPServers] = await Promise.all([
       agentApi.get(agentId),
       llmApi.list(),
-      agentApi.list()
+      agentApi.list(),
+      http.get<MCPServer[]>('/mcp/servers'),
+      http.get<MCPServer[]>(`/mcp/agents/${agentId}/servers`).catch(() => [] as MCPServer[])
     ])
     
     agent.value = agentData
@@ -764,22 +929,19 @@ const loadData = async () => {
     // 过滤掉当前 Agent，得到其他可用 Agent
     availableAgents.value = allAgents.filter((a: Agent) => a.id !== agentId)
     
+    // 加载所有 MCP Server（真实数据）
+    mcpServers.value = allMCPServers || []
+    
+    // 已绑定的 MCP Server ID 列表
+    selectedTools.value = (boundMCPServers || []).map((s: MCPServer) => s.id)
+    
     // 填充配置
     if (agentData.config) {
       config.llm_config_id = agentData.config.llm_config_id || ''
       config.system_prompt = agentData.config.system_prompt || ''
-      selectedTools.value = agentData.config.tools || []
       capabilities.value = agentData.config.capabilities || []
       callableAgents.value = agentData.config.callable_agents || []
     }
-    
-    // 加载 MCP 服务器（模拟数据，实际需要接口）
-    // mcpServers.value = await mcpApi.list()
-    mcpServers.value = [
-      { id: '1', name: 'Web Search', description: '网页搜索工具', enabled: true },
-      { id: '2', name: 'File Manager', description: '文件管理工具', enabled: true },
-      { id: '3', name: 'Code Executor', description: '代码执行工具', enabled: true }
-    ]
   } catch (error) {
     ElMessage.error('加载 Agent 配置失败')
     console.error(error)
@@ -837,17 +999,21 @@ const handleSave = async () => {
   
   saving.value = true
   try {
+    // 1. 保存 Agent 基本配置（不含 MCP 绑定，绑定走独立 API）
     await agentApi.update(agentId, {
       name: agent.value?.name,
       description: agent.value?.description,
       config: {
         llm_config_id: config.llm_config_id,
         system_prompt: config.system_prompt,
-        tools: selectedTools.value,
         capabilities: capabilities.value,
         callable_agents: callableAgents.value
       }
     })
+
+    // 2. 同步 MCP 绑定关系
+    await syncMCPBindings()
+
     ElMessage.success('配置保存成功')
   } catch (error) {
     ElMessage.error('保存失败')
@@ -857,8 +1023,44 @@ const handleSave = async () => {
   }
 }
 
+// 同步 MCP 绑定关系（对比当前选中与后端已绑定，增删差异部分）
+const syncMCPBindings = async () => {
+  try {
+    // 获取后端当前已绑定的 MCP Server
+    const currentBindings = await http.get<MCPServer[]>(`/mcp/agents/${agentId}/servers`).catch(() => [] as MCPServer[])
+    const currentIds = new Set((currentBindings || []).map((s: MCPServer) => s.id))
+    const selectedIds = new Set(selectedTools.value)
+
+    // 需要新增的绑定
+    const toAdd = selectedTools.value.filter(id => !currentIds.has(id))
+    // 需要删除的绑定
+    const toRemove = [...currentIds].filter(id => !selectedIds.has(id))
+
+    // 并行执行绑定和解绑
+    const promises: Promise<any>[] = []
+    for (const mcpServerId of toAdd) {
+      promises.push(
+        http.post('/mcp/bindings', { agent_id: agentId, mcp_server_id: mcpServerId, enabled: true })
+      )
+    }
+    for (const mcpServerId of toRemove) {
+      promises.push(
+        http.delete('/mcp/bindings', { params: { agent_id: agentId, mcp_server_id: mcpServerId } })
+      )
+    }
+
+    if (promises.length > 0) {
+      await Promise.all(promises)
+    }
+  } catch (error) {
+    console.error('Failed to sync MCP bindings:', error)
+    // 绑定同步失败不阻断整体保存
+  }
+}
+
 // 上线 Agent
 const handlePublish = async () => {
+  if (publishing.value) return
   if (!config.llm_config_id) {
     ElMessage.warning('请先选择 LLM 配置')
     return
@@ -879,12 +1081,14 @@ const handlePublish = async () => {
     ElMessage.error('上线失败')
     console.error(error)
   } finally {
-    publishing.value = false
+    // API 完成后再冷却 2 秒，防止状态切换后误触反向操作
+    setTimeout(() => { publishing.value = false }, 2000)
   }
 }
 
 // 下线 Agent
 const handleOffline = async () => {
+  if (publishing.value) return
   publishing.value = true
   try {
     const updatedAgent = await agentApi.stop(agentId) as any
@@ -897,7 +1101,8 @@ const handleOffline = async () => {
     ElMessage.error('下线失败')
     console.error(error)
   } finally {
-    publishing.value = false
+    // API 完成后再冷却 2 秒，防止状态切换后误触反向操作
+    setTimeout(() => { publishing.value = false }, 2000)
   }
 }
 
@@ -1152,16 +1357,19 @@ const saveCapability = () => {
   capabilityDialogVisible.value = false
 }
 
-// 发送消息（测试对话）
+// 当前流式请求的 AbortController
+let currentStreamController: AbortController | null = null
+
+// 发送消息（测试对话 — SSE 流式）
 const sendMessage = async () => {
   const content = inputMessage.value.trim()
   if (!content || chatLoading.value) return
-  
+
   if (!config.llm_config_id) {
     ElMessage.warning('请先选择 LLM 配置')
     return
   }
-  
+
   // 添加用户消息
   messages.value.push({
     role: 'user',
@@ -1169,37 +1377,92 @@ const sendMessage = async () => {
     time: new Date().toLocaleTimeString()
   })
   inputMessage.value = ''
-  
-  // 滚动到底部
+
   await nextTick()
   scrollToBottom()
-  
-  // 调用测试 API
+
+  // 创建一条 assistant 消息，后续实时更新
+  const assistantMsg: ChatMessage = {
+    role: 'assistant',
+    content: '',
+    steps: [],
+    streaming: true,
+    time: new Date().toLocaleTimeString()
+  }
+  messages.value.push(assistantMsg)
   chatLoading.value = true
-  try {
-    const response = await agentApi.test(agentId, {
+
+  currentStreamController = agentApi.testStream(
+    agentId,
+    {
       message: content,
       llm_config_id: config.llm_config_id,
       system_prompt: config.system_prompt,
       callable_agents: callableAgents.value
-    })
-    
-    messages.value.push({
-      role: 'assistant',
-      content: response.message || response.result || '无响应',
-      time: new Date().toLocaleTimeString()
-    })
-  } catch (error: any) {
-    messages.value.push({
-      role: 'assistant',
-      content: `错误: ${error.response?.data?.error || error.message || '请求失败'}`,
-      time: new Date().toLocaleTimeString()
-    })
-  } finally {
-    chatLoading.value = false
-    await nextTick()
-    scrollToBottom()
-  }
+    },
+    // onEvent: 每收到一个 SSE 事件
+    (event) => {
+      const step: ChatStep = {
+        type: event.type as ChatStep['type'],
+        content: event.data.content,
+        agent_id: event.data.agent_id,
+        tool_name: event.data.tool_name,
+        arguments: event.data.arguments,
+        error: event.data.error
+      }
+
+      // token 类型：追加到 content（打字机效果）
+      if (event.type === 'token') {
+        assistantMsg.content += event.data.content || ''
+      }
+      // conclusion: 如果之前没有 token 流（非流式 LLM），用 conclusion 作为最终内容
+      else if (event.type === 'conclusion') {
+        if (!assistantMsg.content) {
+          assistantMsg.content = event.data.content || ''
+        }
+      }
+      // final: 后端最终事件
+      else if (event.type === 'final') {
+        if (!assistantMsg.content) {
+          assistantMsg.content = event.data.message || ''
+        }
+      } else if (event.type === 'tool_call') {
+        // 如果模型输出了 tool_code / JSON 指令，清理显示内容
+        const contentLower = assistantMsg.content.toLowerCase()
+        if (contentLower.includes('tool_code') || contentLower.includes('call_agent') || contentLower.includes('"action"')) {
+          assistantMsg.content = ''
+        }
+      }
+
+      // 所有非 token 类型的 step 都记录到 steps 中展示
+      if (event.type !== 'token' && event.type !== 'final') {
+        if (step.type === 'thinking' && !step.content) {
+          // 空思考不展示
+        } else {
+          assistantMsg.steps!.push(step)
+        }
+      }
+
+      // 触发响应式更新
+      messages.value = [...messages.value]
+      nextTick(() => scrollToBottom())
+    },
+    // onError
+    (error) => {
+      assistantMsg.content = assistantMsg.content || `错误: ${error.message}`
+      assistantMsg.streaming = false
+      chatLoading.value = false
+      messages.value = [...messages.value]
+    },
+    // onDone
+    () => {
+      assistantMsg.streaming = false
+      chatLoading.value = false
+      currentStreamController = null
+      messages.value = [...messages.value]
+      nextTick(() => scrollToBottom())
+    }
+  )
 }
 
 // 清空对话
@@ -1234,6 +1497,8 @@ const handleVisibilityChange = () => {
 onMounted(() => {
   loadData()
   startStatusPolling()
+  checkMobileView()
+  window.addEventListener('resize', checkMobileView)
   document.addEventListener('visibilitychange', handleVisibilityChange)
 })
 
@@ -1251,6 +1516,7 @@ onDeactivated(() => {
 
 onUnmounted(() => {
   stopStatusPolling()
+  window.removeEventListener('resize', checkMobileView)
   document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
 </script>
@@ -1459,68 +1725,93 @@ onUnmounted(() => {
 
 .message {
   display: flex;
-  gap: 12px;
-  margin-bottom: 16px;
+  gap: 10px;
+  margin-bottom: 20px;
+  max-width: 100%;
 }
 
 .message.user {
-  flex-direction: row-reverse;
+  justify-content: flex-end;
+}
+
+.message.assistant {
+  justify-content: flex-start;
+  align-items: flex-start;
 }
 
 .message-avatar {
-  width: 36px;
-  height: 36px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  font-size: 12px;
+  margin-top: 2px;
 }
 
 .message.user .message-avatar {
   background: #409eff;
   color: #fff;
+  order: 2;
 }
 
 .message.assistant .message-avatar {
-  background: #e6f0ff;
-  color: #409eff;
+  background: #f0f0f0;
+  color: #606266;
 }
 
 .message-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.message.user .message-content {
   max-width: 70%;
+  order: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.message.assistant .message-content {
+  max-width: 100%;
 }
 
 .message-text {
   padding: 12px 16px;
-  border-radius: 12px;
+  border-radius: 8px;
   font-size: 14px;
-  line-height: 1.6;
+  line-height: 1.8;
   word-break: break-word;
+  width: 100%;
 }
 
 .message.user .message-text {
-  background: #409eff;
-  color: #fff;
-  border-bottom-right-radius: 4px;
+  background: #fff;
+  color: #303133;
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  width: fit-content;
+  max-width: 100%;
 }
 
 .message.assistant .message-text {
-  background: #fff;
+  background: transparent;
   color: #303133;
-  border-bottom-left-radius: 4px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  padding: 0;
 }
 
 .message-time {
-  font-size: 11px;
+  font-size: 12px;
   color: #909399;
-  margin-top: 4px;
-  text-align: right;
+  margin-top: 6px;
+  padding: 0 4px;
 }
 
 .message.user .message-time {
-  text-align: left;
+  text-align: right;
 }
 
 /* 输入提示动画 */
@@ -1544,6 +1835,149 @@ onUnmounted(() => {
 @keyframes typing {
   0%, 80%, 100% { transform: scale(0.6); opacity: 0.5; }
   40% { transform: scale(1); opacity: 1; }
+}
+
+/* 思考链 steps - 统一折叠 */
+.message-steps-details {
+  margin-top: 12px;
+  border: none;
+}
+
+.message-steps-details > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 10px 14px;
+  background: #f7f8fa;
+  border-radius: 8px;
+  font-size: 13px;
+  color: #606266;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transition: all 0.2s;
+  border: 1px solid transparent;
+}
+
+.message-steps-details > summary:hover {
+  background: #f0f2f5;
+  border-color: #e4e7ed;
+}
+
+.message-steps-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.steps-icon {
+  font-size: 16px;
+  line-height: 1;
+}
+
+.steps-label {
+  font-weight: 400;
+  flex: 1;
+}
+
+.steps-count {
+  font-size: 12px;
+  color: #909399;
+  background: #fff;
+  padding: 2px 8px;
+  border-radius: 10px;
+}
+
+.message-steps {
+  margin-top: 10px;
+  padding: 10px 14px;
+  background: #fafbfc;
+  border-radius: 8px;
+}
+
+.step-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: #606266;
+  background: #fff;
+  border: 1px solid #e8eaed;
+}
+
+.step-item:last-child {
+  margin-bottom: 0;
+}
+
+.step-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 500;
+}
+
+.step-icon {
+  flex-shrink: 0;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.step-label {
+  flex-shrink: 0;
+  font-weight: 500;
+  color: #606266;
+  font-size: 13px;
+}
+
+.step-content {
+  padding-left: 24px;
+  color: #303133;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.step-subsection {
+  margin-top: 8px;
+}
+
+.step-subtitle {
+  font-size: 12px;
+  font-weight: 600;
+  color: #909399;
+  margin-bottom: 6px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.step-text {
+  word-break: break-word;
+  color: #606266;
+}
+
+.step-thinking {
+  background: #f9f9fb;
+}
+
+.step-tool {
+  background: #f5f9ff;
+  border-color: #d9ecff;
+}
+
+.step-error {
+  color: #f56c6c;
+}
+
+/* 流式打字光标 */
+.cursor-blink {
+  animation: blink 1s step-end infinite;
+  color: #409eff;
+  font-weight: bold;
+}
+
+@keyframes blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
 }
 
 .chat-input {
@@ -1966,5 +2400,98 @@ onUnmounted(() => {
 .capability-card-dialog:hover {
   border-color: #409eff;
   background: #f0f7ff;
+}
+
+/* 移动端面板切换 */
+.mobile-panel-tabs {
+  display: flex;
+  justify-content: center;
+  padding: 8px 12px;
+  background: #fff;
+  border-bottom: 1px solid #e4e7ed;
+  flex-shrink: 0;
+}
+
+.mobile-panel-tabs .el-radio-button :deep(.el-radio-button__inner) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* 移动端适配 */
+@media screen and (max-width: 768px) {
+  .header {
+    padding: 0 12px;
+    height: 48px;
+    gap: 8px;
+  }
+
+  .header-left {
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .agent-name {
+    font-size: 14px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 120px;
+  }
+
+  .header-btn-text {
+    display: none;
+  }
+
+  .header-right {
+    gap: 4px;
+  }
+
+  .main-content {
+    flex-direction: column;
+  }
+
+  .config-panel {
+    width: 100% !important;
+    border-right: none !important;
+    border-bottom: 1px solid #e4e7ed;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .debug-panel {
+    width: 100% !important;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .config-content {
+    padding: 12px;
+  }
+
+  .config-section {
+    margin-bottom: 16px;
+  }
+
+  .section-title {
+    font-size: 14px;
+    margin-bottom: 12px;
+  }
+
+  .tools-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .callable-agents-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .chat-input {
+    padding: 10px;
+  }
+
+  .message-content {
+    max-width: 85%;
+  }
 }
 </style>

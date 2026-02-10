@@ -80,7 +80,7 @@ func AutoMigrate() error {
 	if err := runCustomMigrations(); err != nil {
 		log.Printf("Warning: custom migration failed: %v", err)
 	}
-	
+
 	err := DB.AutoMigrate(
 		&models.LLMConfig{},
 		&models.MCPServer{},
@@ -92,6 +92,11 @@ func AutoMigrate() error {
 	)
 	if err != nil {
 		return err
+	}
+
+	// 执行依赖最新表结构的迁移（索引/约束）
+	if err := runPostMigrations(); err != nil {
+		log.Printf("Warning: post migration failed: %v", err)
 	}
 
 	// 初始化系统 Agent
@@ -108,14 +113,14 @@ func initSystemAgents() error {
 	for agentID, defaults := range models.SystemAgentDefaults {
 		var existing models.Agent
 		result := DB.Where("id = ?", agentID).First(&existing)
-		
+
 		if result.Error != nil {
 			// 不存在，创建新的系统 Agent
 			systemType := ""
 			if agentID == models.SystemAgentIDCapabilityExtractor {
 				systemType = models.SystemAgentTypeCapabilityExtractor
 			}
-			
+
 			agent := &models.Agent{
 				ID:          agentID,
 				Name:        defaults.Name,
@@ -125,7 +130,7 @@ func initSystemAgents() error {
 				Status:      "stopped",
 				Config:      defaults.Config,
 			}
-			
+
 			if err := DB.Create(agent).Error; err != nil {
 				return fmt.Errorf("failed to create system agent %s: %w", agentID, err)
 			}
@@ -136,12 +141,12 @@ func initSystemAgents() error {
 			if agentID == models.SystemAgentIDCapabilityExtractor {
 				systemType = models.SystemAgentTypeCapabilityExtractor
 			}
-			
+
 			updates := map[string]interface{}{
 				"is_system":   true,
 				"system_type": systemType,
 			}
-			
+
 			// 如果 config 中没有 system_prompt，则恢复默认值
 			if existing.Config == nil {
 				existing.Config = models.JSONB{}
@@ -151,7 +156,7 @@ func initSystemAgents() error {
 				updates["name"] = defaults.Name
 				updates["description"] = defaults.Description
 			}
-			
+
 			if err := DB.Model(&existing).Updates(updates).Error; err != nil {
 				log.Printf("Warning: failed to update system agent %s: %v", agentID, err)
 			} else {
@@ -159,7 +164,7 @@ func initSystemAgents() error {
 			}
 		}
 	}
-	
+
 	return nil
 }
 
@@ -173,6 +178,26 @@ func runCustomMigrations() error {
 		}
 		log.Println("Column 'type' dropped successfully")
 	}
+
+	return nil
+}
+
+// runPostMigrations 执行依赖最新表结构的迁移
+func runPostMigrations() error {
+	if !DB.Migrator().HasTable(&models.MCPServer{}) {
+		return nil
+	}
+
+	// 为 push 模式创建 external_mcp_id 的唯一约束（仅 external_mcp_id 非空时生效）
+	createUniqueIndexSQL := `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_source_external_id
+ON mcp_servers (source, external_mcp_id)
+WHERE external_mcp_id <> '';
+`
+	if err := DB.Exec(createUniqueIndexSQL).Error; err != nil {
+		return fmt.Errorf("failed to create idx_mcp_source_external_id: %w", err)
+	}
+
 	return nil
 }
 

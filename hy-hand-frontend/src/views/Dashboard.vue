@@ -1,8 +1,8 @@
 <template>
   <div class="dashboard">
     <!-- 统计卡片 -->
-    <el-row :gutter="20" class="stats-row">
-      <el-col :span="6">
+    <el-row :gutter="16" class="stats-row">
+      <el-col :xs="12" :sm="12" :md="6">
         <el-card class="stat-card">
           <div class="stat-content">
             <el-icon class="stat-icon" color="#1890ff"><User /></el-icon>
@@ -13,7 +13,7 @@
           </div>
         </el-card>
       </el-col>
-      <el-col :span="6">
+      <el-col :xs="12" :sm="12" :md="6">
         <el-card class="stat-card">
           <div class="stat-content">
             <el-icon class="stat-icon" color="#52c41a"><CircleCheck /></el-icon>
@@ -24,7 +24,7 @@
           </div>
         </el-card>
       </el-col>
-      <el-col :span="6">
+      <el-col :xs="12" :sm="12" :md="6">
         <el-card class="stat-card">
           <div class="stat-content">
             <el-icon class="stat-icon" color="#faad14"><Clock /></el-icon>
@@ -35,7 +35,7 @@
           </div>
         </el-card>
       </el-col>
-      <el-col :span="6">
+      <el-col :xs="12" :sm="12" :md="6">
         <el-card class="stat-card">
           <div class="stat-content">
             <el-icon class="stat-icon" color="#13c2c2"><Connection /></el-icon>
@@ -49,24 +49,24 @@
     </el-row>
 
     <!-- 图表 -->
-    <el-row :gutter="20" class="chart-row">
-      <el-col :span="12">
+    <el-row :gutter="16" class="chart-row">
+      <el-col :xs="24" :sm="24" :md="12">
         <el-card>
           <template #header>
             <span>Agent 类型分布</span>
           </template>
-          <div v-if="agentTypeData.length > 0" style="height: 300px">
+          <div v-if="agentTypeData.length > 0" class="chart-container">
             <v-chart :option="agentTypeOption" autoresize />
           </div>
           <el-empty v-else description="暂无数据" />
         </el-card>
       </el-col>
-      <el-col :span="12">
+      <el-col :xs="24" :sm="24" :md="12">
         <el-card>
           <template #header>
             <span>Agent 状态分布</span>
           </template>
-          <div v-if="agentStatusData.length > 0" style="height: 300px">
+          <div v-if="agentStatusData.length > 0" class="chart-container">
             <v-chart :option="agentStatusOption" autoresize />
           </div>
           <el-empty v-else description="暂无数据" />
@@ -84,20 +84,20 @@
           </el-button>
         </div>
       </template>
-      <el-table :data="recentTasks" v-loading="tasksLoading">
-        <el-table-column prop="id" label="任务 ID" width="200" />
-        <el-table-column prop="name" label="任务名称" />
-        <el-table-column prop="status" label="状态" width="120">
+      <el-table :data="recentTasks" v-loading="tasksLoading" class="responsive-table">
+        <el-table-column prop="id" label="任务 ID" min-width="160" show-overflow-tooltip />
+        <el-table-column prop="name" label="任务名称" min-width="150" show-overflow-tooltip />
+        <el-table-column prop="status" label="状态" min-width="100">
           <template #default="{ row }">
             <el-tag :type="getStatusType(row.status)">{{ getStatusText(row.status) }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="start_time" label="开始时间" width="180">
+        <el-table-column prop="start_time" label="开始时间" min-width="160">
           <template #default="{ row }">
             {{ formatTime(row.start_time) }}
           </template>
         </el-table-column>
-        <el-table-column prop="duration" label="耗时" width="120">
+        <el-table-column prop="duration" label="耗时" min-width="100">
           <template #default="{ row }">
             {{ row.duration ? `${row.duration}ms` : '-' }}
           </template>
@@ -280,6 +280,7 @@ onMounted(() => {
 .stat-card {
   cursor: pointer;
   transition: all 0.3s;
+  margin-bottom: 12px;
 }
 
 .stat-card:hover {
@@ -318,6 +319,10 @@ onMounted(() => {
   margin-bottom: 20px;
 }
 
+.chart-container {
+  height: 300px;
+}
+
 .recent-tasks {
   margin-bottom: 20px;
 }
@@ -326,5 +331,32 @@ onMounted(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+}
+
+/* 移动端适配 */
+@media screen and (max-width: 768px) {
+  .stat-icon {
+    font-size: 36px;
+  }
+
+  .stat-value {
+    font-size: 22px;
+  }
+
+  .stat-label {
+    font-size: 12px;
+  }
+
+  .stat-content {
+    gap: 10px;
+  }
+
+  .chart-container {
+    height: 250px;
+  }
+
+  .chart-row .el-col {
+    margin-bottom: 12px;
+  }
 }
 </style>

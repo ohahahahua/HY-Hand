@@ -13,7 +13,9 @@ import (
 
 	"github.com/a2aproject/a2a-go/a2a"
 	a2apkg "github.com/hy-hand/backend/internal/a2a"
+	"github.com/hy-hand/backend/internal/chat"
 	"github.com/hy-hand/backend/internal/llm"
+	"github.com/hy-hand/backend/internal/mcp"
 	"github.com/hy-hand/backend/pkg/logger"
 
 	// 导入 providers 包以触发 init() 注册
@@ -29,6 +31,22 @@ type AgentBootstrapConfig struct {
 	Status      string                 `json:"status"`
 	Config      map[string]interface{} `json:"config"`
 	LLMConfig   *llm.ClientConfig      `json:"llm_config,omitempty"`
+	MCPServers  []MCPServerBootstrap   `json:"mcp_servers,omitempty"`
+}
+
+// MCPServerBootstrap MCP Server 启动信息
+type MCPServerBootstrap struct {
+	ID    string              `json:"id"`
+	Name  string              `json:"name"`
+	URL   string              `json:"url"`
+	Tools []MCPToolBootstrap  `json:"tools"`
+}
+
+// MCPToolBootstrap MCP 工具启动信息
+type MCPToolBootstrap struct {
+	Name        string                 `json:"name"`
+	Description string                 `json:"description"`
+	InputSchema map[string]interface{} `json:"inputSchema"`
 }
 
 func main() {
@@ -77,8 +95,17 @@ func main() {
 		log.Info("LLM client created: provider=%s, model=%s", config.LLMConfig.Provider, config.LLMConfig.Model)
 	}
 
+	// 诊断：打印 bootstrap 中的 MCP Server 信息
+	log.Info("Bootstrap MCP Servers: %d servers", len(config.MCPServers))
+	for i, srv := range config.MCPServers {
+		log.Info("  MCP Server [%d]: name=%s, url=%s, tools=%d", i, srv.Name, srv.URL, len(srv.Tools))
+		for j, tool := range srv.Tools {
+			log.Info("    Tool [%d]: %s - %s", j, tool.Name, tool.Description)
+		}
+	}
+
 	// 创建业务处理器
-	handler := NewAgentMessageHandler(agentID, config.Name, llmClient, config.Config, apiBaseURL, log)
+	handler := NewAgentMessageHandler(agentID, config.Name, llmClient, config.Config, apiBaseURL, log, config.MCPServers)
 
 	// 创建 A2A 适配器
 	executor := a2apkg.NewAgentExecutorAdapter(handler, log)
@@ -123,7 +150,7 @@ func main() {
 	// 兼容旧的 /a2a/message 端点（用于 Traefik 路由）
 	mux.Handle("/a2a/message", a2aServer.GetHTTPHandler())
 
-	// 简易 Chat API（供主服务内部调用）
+	// Chat API（供前端直接调用或主服务内部调用，支持流式）
 	mux.HandleFunc("/api/chat", func(w http.ResponseWriter, r *http.Request) {
 		log.Info("Received /api/chat request from %s", r.RemoteAddr)
 		
@@ -135,6 +162,7 @@ func main() {
 
 		var req struct {
 			Message string `json:"message"`
+			Stream  *bool  `json:"stream"` // 默认 true
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			log.Error("/api/chat: Failed to decode request: %v", err)
@@ -144,12 +172,35 @@ func main() {
 			return
 		}
 
-		log.Info("/api/chat: Processing message (len=%d)", len(req.Message))
-		
-		// 调用 handler 处理消息
-		ctx := r.Context()
-		response, err := handler.HandleChat(ctx, req.Message)
-		
+		// 默认流式，只有明确传 stream=false 才走非流式
+		useStream := req.Stream == nil || *req.Stream
+		log.Info("/api/chat: Processing message (len=%d, stream=%v)", len(req.Message), useStream)
+
+		cfg := handler.BuildChatConfig()
+
+		if useStream {
+			// SSE 流式响应
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				http.Error(w, "Streaming not supported", http.StatusInternalServerError)
+				return
+			}
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			w.Header().Set("X-Accel-Buffering", "no")
+
+			chat.ExecuteChatSSE(r.Context(), cfg, req.Message, &chat.FlusherWriter{
+				W:       w,
+				FlushFn: flusher.Flush,
+			})
+			return
+		}
+
+		// 非流式 JSON 响应
+		result, err := chat.ExecuteChat(r.Context(), cfg, req.Message)
+
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			log.Error("/api/chat: Handler error: %v", err)
@@ -158,8 +209,8 @@ func main() {
 			return
 		}
 
-		log.Info("/api/chat: Response sent (len=%d)", len(response))
-		json.NewEncoder(w).Encode(map[string]string{"response": response})
+		log.Info("/api/chat: Response sent (len=%d)", len(result.Response))
+		json.NewEncoder(w).Encode(result)
 	})
 
 	// 创建 HTTP 服务器
@@ -373,13 +424,6 @@ func (r *jsonReaderImpl) Read(p []byte) (n int, err error) {
 
 // ========== 业务处理器 ==========
 
-// CallableAgent 可调用的 Agent 信息
-type CallableAgent struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-}
-
 // AgentMessageHandler 业务消息处理器
 type AgentMessageHandler struct {
 	agentID        string
@@ -388,42 +432,134 @@ type AgentMessageHandler struct {
 	config         map[string]interface{}
 	apiBaseURL     string
 	logger         logger.Logger
-	callableAgents []CallableAgent
+	callableAgents []chat.CallableAgent
+	mcpClients     map[string]*mcp.MCPClient // serverURL -> initialized MCP client
+	mcpTools       []chat.MCPToolRef         // 所有可用的 MCP 工具
 }
 
 // NewAgentMessageHandler 创建业务处理器
-func NewAgentMessageHandler(id, name string, llmClient llm.Client, config map[string]interface{}, apiBaseURL string, log logger.Logger) *AgentMessageHandler {
-	handler := &AgentMessageHandler{
-		agentID:    id,
-		agentName:  name,
-		llmClient:  llmClient,
-		config:     config,
-		apiBaseURL: apiBaseURL,
-		logger:     log,
+func NewAgentMessageHandler(id, name string, llmClient llm.Client, config map[string]interface{}, apiBaseURL string, log logger.Logger, mcpServers []MCPServerBootstrap) *AgentMessageHandler {
+	h := &AgentMessageHandler{
+		agentID:        id,
+		agentName:      name,
+		llmClient:      llmClient,
+		config:         config,
+		apiBaseURL:     apiBaseURL,
+		logger:         log,
+		callableAgents: chat.ParseCallableAgentsFromConfig(config),
+		mcpClients:     make(map[string]*mcp.MCPClient),
+		mcpTools:       []chat.MCPToolRef{},
 	}
 
-	// 解析可调用的 Agent 列表
-	if agents, ok := config["callable_agents"].([]interface{}); ok {
-		for _, a := range agents {
-			if agentMap, ok := a.(map[string]interface{}); ok {
-				handler.callableAgents = append(handler.callableAgents, CallableAgent{
-					ID:          getString(agentMap, "id"),
-					Name:        getString(agentMap, "name"),
-					Description: getString(agentMap, "description"),
+	// 初始化 MCP 工具
+	h.initMCPTools(mcpServers)
+
+	return h
+}
+
+// initMCPTools 从 bootstrap 配置初始化 MCP 工具
+// 为每个 MCP Server 创建客户端，并将其工具注册到工具列表
+// 如果 bootstrap 中工具列表为空，会实时向 MCP Server 发 tools/list 获取
+func (h *AgentMessageHandler) initMCPTools(servers []MCPServerBootstrap) {
+	for _, srv := range servers {
+		if srv.URL == "" {
+			h.logger.Warn("MCP Server '%s' has empty URL, skipping", srv.Name)
+			continue
+		}
+
+		// 创建 MCP 客户端（较长超时，适用于工具调用场景）
+		client := mcp.NewMCPClientWithTimeout(srv.URL, 60*time.Second)
+		h.mcpClients[srv.URL] = client
+
+		// 获取工具列表：优先用 bootstrap 带回的，为空则实时发现
+		tools := srv.Tools
+		if len(tools) == 0 {
+			h.logger.Info("MCP Server '%s' bootstrap tools empty, discovering via tools/list...", srv.Name)
+			discovered, err := client.ListTools()
+			if err != nil {
+				h.logger.Error("MCP Server '%s' (%s) tool discovery failed: %v", srv.Name, srv.URL, err)
+				continue
+			}
+			// 将 mcp.ToolInfo 转换为 MCPToolBootstrap
+			for _, t := range discovered {
+				tools = append(tools, MCPToolBootstrap{
+					Name:        t.Name,
+					Description: t.Description,
+					InputSchema: t.InputSchema,
 				})
 			}
+			h.logger.Info("MCP Server '%s' discovered %d tools via tools/list", srv.Name, len(tools))
+		}
+
+		h.logger.Info("MCP client registered: %s (%s, %d tools)", srv.Name, srv.URL, len(tools))
+
+		for _, tool := range tools {
+			h.mcpTools = append(h.mcpTools, chat.MCPToolRef{
+				ServerURL:   srv.URL,
+				ServerName:  srv.Name,
+				ToolName:    tool.Name,
+				LLMToolName: tool.Name, // buildAllTools 会处理消歧
+				Description: tool.Description,
+				InputSchema: tool.InputSchema,
+			})
 		}
 	}
 
-	return handler
+	h.logger.Info("MCP tools initialized: %d tools from %d servers", len(h.mcpTools), len(h.mcpClients))
 }
 
-// getString 安全获取字符串
-func getString(m map[string]interface{}, key string) string {
-	if v, ok := m[key].(string); ok {
-		return v
+// callMCPTool 调用 MCP 工具（通过 MCP 协议 tools/call）
+func (h *AgentMessageHandler) callMCPTool(ctx context.Context, serverURL, toolName string, arguments map[string]interface{}) (string, error) {
+	client, ok := h.mcpClients[serverURL]
+	if !ok {
+		return "", fmt.Errorf("MCP client not found for server: %s", serverURL)
 	}
-	return ""
+
+	h.logger.Info("Calling MCP tool '%s' on %s", toolName, serverURL)
+
+	result, err := client.CallTool(toolName, arguments)
+	if err != nil {
+		h.logger.Error("MCP tool '%s' call failed: %v", toolName, err)
+		return "", fmt.Errorf("MCP tool '%s' failed: %w", toolName, err)
+	}
+
+	text := mcp.CallToolResultToString(result)
+	h.logger.Info("MCP tool '%s' result (len=%d): %s", toolName, len(text), text)
+	return text, nil
+}
+
+
+// BuildChatConfig 构建统一聊天配置（测试和线上共用）
+func (h *AgentMessageHandler) BuildChatConfig() *chat.ChatConfig {
+	systemPrompt := ""
+	if sp, ok := h.config["system_prompt"].(string); ok && sp != "" {
+		systemPrompt = sp
+	}
+	if h.logger != nil {
+		if systemPrompt == "" {
+			h.logger.Info("System prompt: empty")
+		} else {
+			h.logger.Info("System prompt: len=%d", len(systemPrompt))
+			h.logger.Info("System prompt content:\n%s", systemPrompt)
+		}
+	}
+
+	cfg := &chat.ChatConfig{
+		LLMClient:      h.llmClient,
+		SystemPrompt:   systemPrompt,
+		CallableAgents: h.callableAgents,
+		CallAgentFn:    h.callAgent,
+		Logger:         h.logger,
+	}
+
+	// 注入 MCP 工具（如果有绑定的 MCP Server）
+	if len(h.mcpTools) > 0 {
+		cfg.MCPTools = h.mcpTools
+		cfg.CallMCPToolFn = h.callMCPTool
+		h.logger.Info("MCP tools injected: %d tools", len(h.mcpTools))
+	}
+
+	return cfg
 }
 
 // HandleMessage 实现 a2a.MessageHandler 接口
@@ -434,272 +570,26 @@ func (h *AgentMessageHandler) HandleMessage(ctx context.Context, userMessage str
 		return "", fmt.Errorf("empty message")
 	}
 
-	// 如果没有 LLM 客户端，返回简单响应
 	if h.llmClient == nil {
 		return fmt.Sprintf("Agent %s received: %s (No LLM configured)", h.agentName, userMessage), nil
 	}
 
-	// 使用 LLM 处理
-	return h.processWithLLM(ctx, userMessage)
-}
-
-// HandleChat 处理简单的聊天请求（供主服务内部调用）
-func (h *AgentMessageHandler) HandleChat(ctx context.Context, message string) (string, error) {
-	h.logger.Info("Chat request: %s", message)
-	return h.HandleMessage(ctx, message, nil)
-}
-
-// processWithLLM 使用 LLM 处理请求
-func (h *AgentMessageHandler) processWithLLM(ctx context.Context, userInput string) (string, error) {
-	// 构建 System Prompt
-	systemPrompt := h.buildSystemPrompt()
-
-	// 对话历史
-	messages := []llm.Message{
-		{Role: "system", Content: systemPrompt},
-		{Role: "user", Content: userInput},
-	}
-
-	// 最大迭代次数
-	maxIterations := 5
-	var calledAgents []string
-
-	for i := 0; i < maxIterations; i++ {
-		h.logger.Info("LLM iteration %d", i+1)
-
-		// 调用 LLM
-		response, err := h.llmClient.Chat(ctx, messages, &llm.Options{})
-		if err != nil {
-			return "", fmt.Errorf("LLM call failed: %w", err)
-		}
-
-		llmOutput := response.Message.Content
-		h.logger.Info("LLM output: %s", llmOutput)
-
-		// 尝试解析 Agent 调用请求
-		callRequest, err := h.parseAgentCallRequest(llmOutput)
-		if err != nil {
-			// 无法解析，说明 LLM 直接返回了响应
-			return llmOutput, nil
-		}
-
-		// 根据 action 处理
-		if callRequest.Action == "respond" {
-			return callRequest.Response, nil
-		}
-
-		if callRequest.Action == "call_agent" {
-			// 调用其他 Agent
-			targetAgentID := callRequest.AgentID
-			if targetAgentID == "" {
-				targetAgentID = h.findAgentIDByName(callRequest.AgentName)
-			}
-
-			if targetAgentID == "" || !h.canCallAgent(targetAgentID) {
-				messages = append(messages, llm.Message{Role: "assistant", Content: llmOutput})
-				messages = append(messages, llm.Message{
-					Role:    "user",
-					Content: fmt.Sprintf("Error: Agent '%s' not found or not authorized. Available agents: %s", callRequest.AgentName, h.getCallableAgentNames()),
-				})
-				continue
-			}
-
-			// 通过 A2A 协议调用 Agent
-			h.logger.Info("Calling agent: %s", targetAgentID)
-			agentResult, err := h.callAgent(ctx, targetAgentID, callRequest.Message)
-			calledAgents = append(calledAgents, targetAgentID)
-
-			if err != nil {
-				messages = append(messages, llm.Message{Role: "assistant", Content: llmOutput})
-				messages = append(messages, llm.Message{
-					Role:    "user",
-					Content: fmt.Sprintf("Agent call failed: %v. Please try a different approach.", err),
-				})
-				continue
-			}
-
-			// 将结果告诉 LLM
-			messages = append(messages, llm.Message{Role: "assistant", Content: llmOutput})
-			messages = append(messages, llm.Message{
-				Role:    "user",
-				Content: fmt.Sprintf("Agent '%s' returned: %s\n\nPlease provide the final response based on this result.", targetAgentID, agentResult),
-			})
-			continue
-		}
-
-		// 未知 action，直接返回
-		return llmOutput, nil
-	}
-
-	return "", fmt.Errorf("maximum iterations reached")
-}
-
-// callAgent 通过 A2A 协议调用其他 Agent（带重试）
-func (h *AgentMessageHandler) callAgent(ctx context.Context, targetAgentID, message string) (string, error) {
-	// 获取目标 Agent 的信息
-	agentURL := fmt.Sprintf("http://agent-%s:8080/a2a", targetAgentID)
-
-	// 创建 A2A 客户端（使用封装的带重试功能的客户端）
-	client, err := a2apkg.NewA2AClient(ctx, agentURL, h.logger)
+	result, err := chat.ExecuteChat(ctx, h.BuildChatConfig(), userMessage)
 	if err != nil {
-		return "", fmt.Errorf("failed to create client: %w", err)
+		return "", err
 	}
-	defer client.Close()
+	return result.Response, nil
+}
 
-	// 发送消息（内置重试逻辑）
-	result, err := client.SendMessage(ctx, message)
+// callAgent 通过 A2A 协议调用其他 Agent
+func (h *AgentMessageHandler) callAgent(ctx context.Context, targetAgentID, message string) (string, error) {
+	agentURL := fmt.Sprintf("http://agent-%s:8080/a2a", targetAgentID)
+	h.logger.Info("Calling agent via A2A: %s -> %s", targetAgentID, agentURL)
+
+	result, err := a2apkg.CallAgent(ctx, agentURL, message, h.logger)
 	if err != nil {
 		return "", fmt.Errorf("failed to send message: %w", err)
 	}
 
 	return result, nil
-}
-
-// AgentCallRequest LLM 输出的 Agent 调用请求
-type AgentCallRequest struct {
-	Action    string `json:"action"`
-	AgentID   string `json:"agent_id"`
-	AgentName string `json:"agent_name"`
-	Message   string `json:"message"`
-	Response  string `json:"response"`
-}
-
-// buildSystemPrompt 构建 System Prompt
-func (h *AgentMessageHandler) buildSystemPrompt() string {
-	basePrompt := "You are a helpful assistant."
-	if sp, ok := h.config["system_prompt"].(string); ok && sp != "" {
-		basePrompt = sp
-	}
-
-	if len(h.callableAgents) == 0 {
-		return basePrompt
-	}
-
-	agentListStr := ""
-	for _, agent := range h.callableAgents {
-		agentListStr += fmt.Sprintf("- **%s** (ID: %s): %s\n", agent.Name, agent.ID, agent.Description)
-	}
-
-	return fmt.Sprintf(`%s
-
-## Available Agents (A2A Protocol)
-
-You can call the following agents:
-
-%s
-## How to Call an Agent
-
-When you need help from another agent, respond with JSON:
-
-`+"```json"+`
-{
-  "action": "call_agent",
-  "agent_id": "<agent_id>",
-  "message": "<message to send>"
-}
-`+"```"+`
-
-## How to Respond Directly
-
-When you have the final answer:
-
-`+"```json"+`
-{
-  "action": "respond",
-  "response": "<your response>"
-}
-`+"```"+`
-
-Or simply respond directly without JSON if you don't need to call any agent.
-`, basePrompt, agentListStr)
-}
-
-// parseAgentCallRequest 解析 Agent 调用请求
-func (h *AgentMessageHandler) parseAgentCallRequest(output string) (*AgentCallRequest, error) {
-	var request AgentCallRequest
-	if err := json.Unmarshal([]byte(output), &request); err == nil {
-		if request.Action != "" {
-			return &request, nil
-		}
-	}
-
-	// 从 markdown 中提取 JSON
-	jsonStr := extractJSONFromMarkdown(output)
-	if jsonStr != "" {
-		if err := json.Unmarshal([]byte(jsonStr), &request); err == nil {
-			if request.Action != "" {
-				return &request, nil
-			}
-		}
-	}
-
-	return nil, fmt.Errorf("not a valid agent call request")
-}
-
-// extractJSONFromMarkdown 从 markdown 中提取 JSON
-func extractJSONFromMarkdown(text string) string {
-	start := -1
-	jsonStart := "```json"
-	for i := 0; i <= len(text)-len(jsonStart); i++ {
-		if text[i:i+len(jsonStart)] == jsonStart {
-			start = i + len(jsonStart)
-			break
-		}
-	}
-	if start == -1 {
-		for i := 0; i <= len(text)-3; i++ {
-			if text[i:i+3] == "```" {
-				start = i + 3
-				break
-			}
-		}
-	}
-	if start == -1 {
-		return ""
-	}
-
-	for start < len(text) && (text[start] == '\n' || text[start] == '\r') {
-		start++
-	}
-
-	remaining := text[start:]
-	for i := 0; i <= len(remaining)-3; i++ {
-		if remaining[i:i+3] == "```" {
-			return text[start : start+i]
-		}
-	}
-
-	return ""
-}
-
-// findAgentIDByName 通过名称查找 Agent ID
-func (h *AgentMessageHandler) findAgentIDByName(name string) string {
-	for _, agent := range h.callableAgents {
-		if agent.Name == name {
-			return agent.ID
-		}
-	}
-	return ""
-}
-
-// canCallAgent 检查是否可以调用指定 Agent
-func (h *AgentMessageHandler) canCallAgent(agentID string) bool {
-	for _, agent := range h.callableAgents {
-		if agent.ID == agentID {
-			return true
-		}
-	}
-	return false
-}
-
-// getCallableAgentNames 获取可调用 Agent 名称列表
-func (h *AgentMessageHandler) getCallableAgentNames() string {
-	names := ""
-	for i, agent := range h.callableAgents {
-		if i > 0 {
-			names += ", "
-		}
-		names += agent.Name
-	}
-	return "[" + names + "]"
 }

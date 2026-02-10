@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/hy-hand/backend/internal/llm"
@@ -27,6 +28,18 @@ func NewQwenClient(config llm.ClientConfig) (llm.Client, error) {
 	if baseURL == "" {
 		baseURL = "https://dashscope.aliyuncs.com/api/v1"
 	}
+
+	// Qwen3 使用 OpenAI 兼容模式以获得稳定的 tool_calls 行为
+	if isQwen3Model(config.Model) {
+		compatibleURL := "https://dashscope.aliyuncs.com/compatible-mode/v1"
+		// 仅在未显式指定非默认 base_url 时自动切换
+		if config.BaseURL == "" || strings.Contains(baseURL, "dashscope.aliyuncs.com/api/v1") {
+			compatConfig := config
+			compatConfig.Provider = "custom"
+			compatConfig.BaseURL = compatibleURL
+			return NewOpenAIClient(compatConfig)
+		}
+	}
 	return &QwenClient{
 		apiKey:  config.APIKey,
 		baseURL: baseURL,
@@ -34,6 +47,14 @@ func NewQwenClient(config llm.ClientConfig) (llm.Client, error) {
 		config:  config.Options,
 		client:  &http.Client{Timeout: 60 * time.Second},
 	}, nil
+}
+
+func isQwen3Model(model string) bool {
+	if model == "" {
+		return false
+	}
+	m := strings.ToLower(model)
+	return strings.HasPrefix(m, "qwen3") || strings.HasPrefix(m, "qwen-3")
 }
 
 // getModel 获取模型名称
@@ -58,8 +79,34 @@ type QwenInput struct {
 
 // QwenMessage 消息
 type QwenMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string          `json:"role"`
+	Content    string          `json:"content"`
+	ToolCalls  []QwenToolCall  `json:"tool_calls,omitempty"`
+	ToolCallID string          `json:"tool_call_id,omitempty"`
+	Name       string          `json:"name,omitempty"`
+}
+
+// QwenToolCall 工具调用
+type QwenToolCall struct {
+	ID       string `json:"id,omitempty"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+// QwenTool 工具定义
+type QwenTool struct {
+	Type     string       `json:"type"`
+	Function QwenFunction `json:"function"`
+}
+
+// QwenFunction 函数定义
+type QwenFunction struct {
+	Name        string                 `json:"name"`
+	Description string                 `json:"description"`
+	Parameters  map[string]interface{} `json:"parameters"`
 }
 
 // QwenParameters 参数
@@ -77,8 +124,9 @@ type QwenResponse struct {
 		FinishReason string `json:"finish_reason"`
 		Choices      []struct {
 			Message struct {
-				Role    string `json:"role"`
-				Content string `json:"content"`
+				Role      string         `json:"role"`
+				Content   string         `json:"content"`
+				ToolCalls []QwenToolCall `json:"tool_calls,omitempty"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`

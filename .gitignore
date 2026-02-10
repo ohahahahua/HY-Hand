@@ -9,6 +9,7 @@
 ehthumbs.db
 Thumbs.db
 Desktop.ini
+**/.smbdelete*
 
 # =========================
 # IDE / Editor
@@ -36,6 +37,7 @@ hy-hand-backend/vendor/
 # Go build cache
 hy-hand-backend/go.work
 hy-hand-backend/go.work.sum
+**/.gocache/
 
 # Test coverage
 hy-hand-backend/*.out

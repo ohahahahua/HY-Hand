@@ -129,3 +129,49 @@ func (h *MCPHandler) GetAgentMCPServers(c *gin.Context) {
 
 	c.JSON(http.StatusOK, servers)
 }
+
+// RefreshMCPServer 手动刷新 MCP Server 信息
+// POST /api/mcp/servers/:id/refresh
+func (h *MCPHandler) RefreshMCPServer(c *gin.Context) {
+	id := c.Param("id")
+
+	server, changed, err := h.mcpService.RefreshMCPServer(id)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"code":    0,
+		"message": "refreshed",
+		"data": gin.H{
+			"changed":     changed,
+			"name":        server.Name,
+			"tools_count": server.ToolsCount,
+		},
+	})
+}
+
+// ParseServerFromURL 从 URL 解析 MCP Server 信息
+func (h *MCPHandler) ParseServerFromURL(c *gin.Context) {
+	var req struct {
+		URL string `json:"url" binding:"required"`
+	}
+	
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "URL is required"})
+		return
+	}
+
+	// 解析 MCP Server
+	parsed, err := mcp.ParseServerFromURL(req.URL)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "Failed to parse MCP server",
+			"details": err.Error(),
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, parsed)
+}

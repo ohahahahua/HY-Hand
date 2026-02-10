@@ -80,15 +80,24 @@
 - [x] 成本计算
 - [x] 思考过程记录支持
 
-### 4. MCP 管理 (100%)
+### 4. MCP 管理 (100% 基础 + 外部注册设计中)
 
-#### ✅ MCP Service
+#### ✅ MCP Service（基础）
 - [x] `internal/mcp/service.go` - MCP 管理服务
 - [x] MCP Server CRUD
 - [x] Agent ↔ MCP Server 绑定管理
 - [x] 多对多关系支持
 - [x] 优先级管理
 - [x] 动态绑定/解绑
+
+#### 🆕 MCP 外部注册与自动发现（设计完成，待开发）
+- [ ] Push 模式：外部 MCP 主动注册 + 心跳 + version_token 变更检测
+- [ ] Pull 模式：平台定时轮询第三方 MCP + 自动变更检测
+- [ ] API Key 认证中间件 + MCP Token 认证
+- [ ] 心跳超时检测 + Pull 调度器
+- [ ] 前端 MCP 管理页面区分展示（manual/push/pull）
+- 📄 设计文档：[docs/features/mcp-external-registration.md](./docs/features/mcp-external-registration.md)
+- 📊 进度跟踪：[docs/features/mcp-external-registration-progress.md](./docs/features/mcp-external-registration-progress.md)
 
 ### 5. 监控系统 (100%)
 
@@ -488,21 +497,26 @@
 ## 🎯 下一步优先级
 
 ### 高优先级（P0）
-1. ⚡ **前端优化** - 用户体验提升 🆕
+1. ⚡ **MCP 外部注册与自动发现** - 支持外部 MCP 接入 🆕
+   - Push 模式（外部主动注册 + 心跳 + version_token）
+   - Pull 模式（平台定时轮询第三方 MCP）
+   - API Key / MCP Token 认证
+
+2. ⚡ **前端优化** - 用户体验提升
    - 用户认证系统
    - 调用链可视化
    - 实时更新
 
-2. ⚡ **具体业务 Agent 实现** - 验证平台能力
+3. ⚡ **具体业务 Agent 实现** - 验证平台能力
    - 需求分析 Agent
    - 工作流设计 Agent
    - Dify 部署 Agent
    - 协调 Agent
 
 ### 中优先级（P1）
-3. 📌 **DSL 生成器增强** - 具体节点生成逻辑
-4. 📌 **Agent 能力扩展** - MCP 工具集成
-5. 📌 **智能路由** - 负载均衡和 Agent 评分
+4. 📌 **DSL 生成器增强** - 具体节点生成逻辑
+5. 📌 **Agent 能力扩展** - MCP 工具集成
+6. 📌 **智能路由** - 负载均衡和 Agent 评分
 
 ### 低优先级（P2）
 6. 🔹 **认证和授权** - 用户管理和权限
@@ -668,8 +682,8 @@ curl http://localhost:8080/api/monitoring/llm-calls?task_id={task_id}
 
 ---
 
-**最后更新**: 2026年2月4日  
-**状态**: 🎉 平台底座和前端应用已完成！  
+**最后更新**: 2026年2月10日  
+**状态**: 🎉 平台底座和前端应用已完成！MCP 外部注册功能设计中 🆕  
 **进度**: 85% ✅
 
 **Web 界面**: http://localhost:3000 🌐  

@@ -26,6 +26,7 @@ export default defineConfig({
   },
   server: {
     port: 3000,
+    allowedHosts: ['localhost', '127.0.0.1', 'www.huanovai.com', 'huanovai.com'],
     proxy: {
       '/api': {
         target: 'http://localhost:8080',

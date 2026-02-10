@@ -54,6 +54,12 @@ const routes: RouteRecordRaw[] = [
         name: 'DeepResearch',
         component: () => import('@/views/research/DeepResearch.vue'),
         meta: { title: 'Deep Research', icon: 'Search' }
+      },
+      {
+        path: 'docs',
+        name: 'DocCenter',
+        component: () => import('@/views/docs/DocCenter.vue'),
+        meta: { title: '文档中心', icon: 'Document' }
       }
     ]
   }

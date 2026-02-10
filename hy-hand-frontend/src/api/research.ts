@@ -1,4 +1,4 @@
-import http from '@/utils/http'
+import { http } from './request'
 
 export interface ResearchTask {
   id: string
