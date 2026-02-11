@@ -64,6 +64,7 @@ type StepCallback func(step Step)
 // ChatConfig 核心执行函数的配置
 type ChatConfig struct {
 	LLMClient      llm.Client
+	LLMConfigInfo  *LLMConfigInfo  // LLM 配置摘要（用于日志打印，可选）
 	SystemPrompt   string
 	CallableAgents []CallableAgent
 	CallAgentFn    CallAgentFunc   // 调用其他 Agent 的函数
@@ -72,6 +73,14 @@ type ChatConfig struct {
 	Logger         logger.Logger
 	MaxIterations  int             // 最大迭代次数，默认 5
 	OnStep         StepCallback    // 实时步骤回调（可选，流式场景使用）
+}
+
+// LLMConfigInfo LLM 配置摘要信息（仅用于日志打印）
+type LLMConfigInfo struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	BaseURL  string `json:"base_url,omitempty"`
+	ProxyURL string `json:"proxy_url,omitempty"`
 }
 
 // ExecuteChat 核心对话执行函数（统一入口）
@@ -87,6 +96,15 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 	}
 
 	log := cfg.Logger
+
+	// 打印 LLM 模型配置信息
+	if cfg.LLMConfigInfo != nil {
+		info := cfg.LLMConfigInfo
+		log.Info("[LLM Config] Provider: %s, Model: %s, BaseURL: %s, Proxy: %s",
+			info.Provider, info.Model, info.BaseURL, info.ProxyURL)
+	} else {
+		log.Info("[LLM Config] Provider: %s (detail config info not available)", cfg.LLMClient.GetProvider())
+	}
 
 	steps := []Step{}
 

@@ -2,8 +2,10 @@ package handlers
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -33,6 +35,7 @@ type LLMConfigRequest struct {
 	Provider     string                 `json:"provider"`
 	APIKey       string                 `json:"api_key"`
 	BaseURL      string                 `json:"base_url"`
+	ProxyURL     string                 `json:"proxy_url"`     // HTTP/SOCKS5 代理地址
 	Model        string                 `json:"model"`
 	ModelType    string                 `json:"model_type"`    // "standard" 或 "agent"
 	Capabilities []string               `json:"capabilities"`  // 模型能力列表
@@ -55,6 +58,7 @@ func (h *LLMHandler) CreateConfig(c *gin.Context) {
 		Provider:   req.Provider,
 		APIKey:     req.APIKey,
 		BaseURL:    req.BaseURL,
+		ProxyURL:   req.ProxyURL,
 		Model:      req.Model,
 		Parameters: req.Parameters,
 		Enabled:    req.Enabled,
@@ -113,6 +117,7 @@ func (h *LLMHandler) UpdateConfig(c *gin.Context) {
 	existing.Name = req.Name
 	existing.Provider = req.Provider
 	existing.BaseURL = req.BaseURL
+	existing.ProxyURL = req.ProxyURL
 	existing.Model = req.Model
 	existing.Parameters = req.Parameters
 	existing.Enabled = req.Enabled
@@ -267,6 +272,7 @@ type FetchModelsRequest struct {
 	Provider string `json:"provider"`
 	APIKey   string `json:"api_key"`
 	BaseURL  string `json:"base_url"`
+	ProxyURL string `json:"proxy_url"`
 }
 
 // FetchModels 根据 API Key 获取可用模型列表
@@ -293,6 +299,7 @@ func (h *LLMHandler) FetchModels(c *gin.Context) {
 		Provider: req.Provider,
 		APIKey:   req.APIKey,
 		BaseURL:  req.BaseURL,
+		ProxyURL: req.ProxyURL,
 	}
 
 	client, err := llm.CreateClient(config)
@@ -327,6 +334,7 @@ func (h *LLMHandler) ExportConfigs(c *gin.Context) {
 			"provider":   cfg.Provider,
 			"api_key":    cfg.APIKey, // 导出时包含 API Key
 			"base_url":   cfg.BaseURL,
+			"proxy_url":  cfg.ProxyURL,
 			"model":      cfg.Model,
 			"parameters": cfg.Parameters,
 			"enabled":    cfg.Enabled,
@@ -369,6 +377,7 @@ func (h *LLMHandler) ImportConfigs(c *gin.Context) {
 		provider, _ := item["provider"].(string)
 		apiKey, _ := item["api_key"].(string)
 		baseURL, _ := item["base_url"].(string)
+		proxyURL, _ := item["proxy_url"].(string)
 		model, _ := item["model"].(string)
 		enabled, _ := item["enabled"].(bool)
 		isDefault, _ := item["is_default"].(bool)
@@ -390,6 +399,7 @@ func (h *LLMHandler) ImportConfigs(c *gin.Context) {
 			Provider:   provider,
 			APIKey:     apiKey,
 			BaseURL:    baseURL,
+			ProxyURL:   proxyURL,
 			Model:      model,
 			Parameters: params,
 			Enabled:    enabled,
@@ -473,4 +483,81 @@ func (h *LLMHandler) GetConfigCapabilities(c *gin.Context) {
 		"capabilities": caps,
 		"description":  description,
 	})
+}
+
+// TestProxyRequest 测试代理连通性请求
+type TestProxyRequest struct {
+	ProxyURLs []string `json:"proxy_urls"` // 要测试的代理地址列表
+	TargetURL string   `json:"target_url"` // 可选，测试目标地址，默认 https://www.google.com
+}
+
+// TestProxyResult 单个代理测试结果
+type TestProxyResult struct {
+	ProxyURL string `json:"proxy_url"`
+	Success  bool   `json:"success"`
+	Latency  int64  `json:"latency_ms"` // 延迟（毫秒）
+	Error    string `json:"error,omitempty"`
+}
+
+// TestProxy 测试代理连通性
+// [做什么] 批量测试多个代理地址的连通性
+// [关键逻辑] 并发测试所有代理地址，通过代理访问目标 URL，返回每个代理的成功/失败和延迟
+// [陷阱提示] 超时设置为 10 秒，避免长时间阻塞
+func (h *LLMHandler) TestProxy(c *gin.Context) {
+	var req TestProxyRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if len(req.ProxyURLs) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "proxy_urls is required"})
+		return
+	}
+
+	targetURL := req.TargetURL
+	if targetURL == "" {
+		targetURL = "https://www.google.com"
+	}
+
+	// 并发测试所有代理
+	results := make([]TestProxyResult, len(req.ProxyURLs))
+	done := make(chan int, len(req.ProxyURLs))
+
+	for i, proxyURL := range req.ProxyURLs {
+		go func(idx int, pURL string) {
+			result := TestProxyResult{ProxyURL: pURL}
+
+			httpClient, err := llm.NewHTTPClient(pURL, 10*time.Second)
+			if err != nil {
+				result.Error = fmt.Sprintf("创建代理客户端失败: %v", err)
+				results[idx] = result
+				done <- idx
+				return
+			}
+
+			start := time.Now()
+			resp, err := httpClient.Get(targetURL)
+			latency := time.Since(start).Milliseconds()
+
+			if err != nil {
+				result.Error = fmt.Sprintf("连接失败: %v", err)
+				result.Latency = latency
+			} else {
+				resp.Body.Close()
+				result.Success = true
+				result.Latency = latency
+			}
+
+			results[idx] = result
+			done <- idx
+		}(i, proxyURL)
+	}
+
+	// 等待所有测试完成
+	for range req.ProxyURLs {
+		<-done
+	}
+
+	c.JSON(http.StatusOK, gin.H{"results": results})
 }

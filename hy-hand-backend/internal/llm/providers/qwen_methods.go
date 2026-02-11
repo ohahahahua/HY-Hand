@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 
@@ -94,6 +95,16 @@ func (c *QwenClient) ChatWithTools(ctx context.Context, messages []llm.Message, 
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 
+	// 调试日志：打印请求信息
+	maskedKey := c.apiKey
+	if len(maskedKey) > 8 {
+		maskedKey = maskedKey[:4] + "****" + maskedKey[len(maskedKey)-4:]
+	}
+	log.Printf("[Qwen ChatWithTools] URL: %s", url)
+	log.Printf("[Qwen ChatWithTools] Model: %s, BaseURL: %s", c.model, c.baseURL)
+	log.Printf("[Qwen ChatWithTools] API Key (masked): %s (len=%d)", maskedKey, len(c.apiKey))
+	log.Printf("[Qwen ChatWithTools] Authorization header: Bearer %s", maskedKey)
+
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
@@ -105,7 +116,9 @@ func (c *QwenClient) ChatWithTools(ctx context.Context, messages []llm.Message, 
 		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 
+	log.Printf("[Qwen ChatWithTools] Response status: %d", resp.StatusCode)
 	if resp.StatusCode != http.StatusOK {
+		log.Printf("[Qwen ChatWithTools] Response body: %s", string(body))
 		return nil, fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(body))
 	}
 

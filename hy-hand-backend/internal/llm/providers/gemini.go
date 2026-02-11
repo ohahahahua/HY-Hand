@@ -27,12 +27,18 @@ func NewGeminiClient(config llm.ClientConfig) (llm.Client, error) {
 	if baseURL == "" {
 		baseURL = "https://generativelanguage.googleapis.com/v1beta"
 	}
+
+	httpClient, err := llm.NewHTTPClient(config.ProxyURL, 60*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create HTTP client with proxy: %w", err)
+	}
+
 	return &GeminiClient{
 		apiKey:  config.APIKey,
 		baseURL: baseURL,
 		model:   config.Model,
 		config:  config.Options,
-		client:  &http.Client{Timeout: 60 * time.Second},
+		client:  httpClient,
 	}, nil
 }
 

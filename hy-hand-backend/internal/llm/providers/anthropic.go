@@ -27,12 +27,18 @@ func NewAnthropicClient(config llm.ClientConfig) (llm.Client, error) {
 	if baseURL == "" {
 		baseURL = "https://api.anthropic.com/v1"
 	}
+
+	httpClient, err := llm.NewHTTPClient(config.ProxyURL, 60*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create HTTP client with proxy: %w", err)
+	}
+
 	return &AnthropicClient{
 		apiKey:  config.APIKey,
 		baseURL: baseURL,
 		model:   config.Model,
 		config:  config.Options,
-		client:  &http.Client{Timeout: 60 * time.Second},
+		client:  httpClient,
 	}, nil
 }
 

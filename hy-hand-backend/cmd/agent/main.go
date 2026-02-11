@@ -104,8 +104,19 @@ func main() {
 		}
 	}
 
+	// 构建 LLM 配置摘要（用于日志打印）
+	var llmConfigInfo *chat.LLMConfigInfo
+	if config.LLMConfig != nil {
+		llmConfigInfo = &chat.LLMConfigInfo{
+			Provider: config.LLMConfig.Provider,
+			Model:    config.LLMConfig.Model,
+			BaseURL:  config.LLMConfig.BaseURL,
+			ProxyURL: config.LLMConfig.ProxyURL,
+		}
+	}
+
 	// 创建业务处理器
-	handler := NewAgentMessageHandler(agentID, config.Name, llmClient, config.Config, apiBaseURL, log, config.MCPServers)
+	handler := NewAgentMessageHandler(agentID, config.Name, llmClient, llmConfigInfo, config.Config, apiBaseURL, log, config.MCPServers)
 
 	// 创建 A2A 适配器
 	executor := a2apkg.NewAgentExecutorAdapter(handler, log)
@@ -429,6 +440,7 @@ type AgentMessageHandler struct {
 	agentID        string
 	agentName      string
 	llmClient      llm.Client
+	llmConfigInfo  *chat.LLMConfigInfo       // LLM 配置摘要（用于日志打印）
 	config         map[string]interface{}
 	apiBaseURL     string
 	logger         logger.Logger
@@ -438,11 +450,12 @@ type AgentMessageHandler struct {
 }
 
 // NewAgentMessageHandler 创建业务处理器
-func NewAgentMessageHandler(id, name string, llmClient llm.Client, config map[string]interface{}, apiBaseURL string, log logger.Logger, mcpServers []MCPServerBootstrap) *AgentMessageHandler {
+func NewAgentMessageHandler(id, name string, llmClient llm.Client, llmConfigInfo *chat.LLMConfigInfo, config map[string]interface{}, apiBaseURL string, log logger.Logger, mcpServers []MCPServerBootstrap) *AgentMessageHandler {
 	h := &AgentMessageHandler{
 		agentID:        id,
 		agentName:      name,
 		llmClient:      llmClient,
+		llmConfigInfo:  llmConfigInfo,
 		config:         config,
 		apiBaseURL:     apiBaseURL,
 		logger:         log,
@@ -546,6 +559,7 @@ func (h *AgentMessageHandler) BuildChatConfig() *chat.ChatConfig {
 
 	cfg := &chat.ChatConfig{
 		LLMClient:      h.llmClient,
+		LLMConfigInfo:  h.llmConfigInfo,
 		SystemPrompt:   systemPrompt,
 		CallableAgents: h.callableAgents,
 		CallAgentFn:    h.callAgent,

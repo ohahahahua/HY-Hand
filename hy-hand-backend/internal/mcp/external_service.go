@@ -15,26 +15,25 @@ import (
 	"gorm.io/gorm"
 )
 
-// IssueExternalMCPID 生成外部 MCP 稳定标识（由平台签发）
-func (s *Service) IssueExternalMCPID() string {
-	return uuid.New().String()
-}
-
 // RegisterExternalMCP 注册外部 MCP Server（Push 模式）
-// 1. 检查 external_mcp_id 是否已注册（幂等）
-// 2. 调用 MCP URL 通过标准协议拉取信息
-// 3. 生成 mcp_token
-// 4. 保存到数据库
-func (s *Service) RegisterExternalMCP(url string, externalMCPID string, versionToken string) (*models.MCPServer, string, bool, error) {
-	if externalMCPID == "" {
-		return nil, "", false, fmt.Errorf("external_mcp_id 不能为空")
-	}
+// 简化后的流程：
+//   - 不带 mcp_token：首次注册，生成新 ID 和 Token
+//   - 带 mcp_token：幂等重注册，按 Token 查找已有记录并更新
+//
+// 返回值：(server, mcp_token, created, error)
+func (s *Service) RegisterExternalMCP(url string, mcpToken string, versionToken string) (*models.MCPServer, string, bool, error) {
+	// 带 mcp_token 的幂等重注册
+	if mcpToken != "" {
+		var existing models.MCPServer
+		err := s.db.Where("mcp_token = ? AND source = ?", mcpToken, models.MCPSourcePush).First(&existing).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, "", false, fmt.Errorf("mcp_token 无效或记录不存在")
+			}
+			return nil, "", false, fmt.Errorf("查询 MCP Server 失败: %w", err)
+		}
 
-	// 优先按 external_mcp_id 检查是否已注册
-	var existing models.MCPServer
-	err := s.db.Where("source = ? AND external_mcp_id = ?", models.MCPSourcePush, externalMCPID).First(&existing).Error
-	if err == nil {
-		// 已存在且 URL 未变化，直接返回已有记录（幂等）
+		// 已存在且 URL 未变化，直接返回（幂等）
 		if existing.URL == url {
 			return &existing, existing.MCPToken, false, nil
 		}
@@ -66,31 +65,8 @@ func (s *Service) RegisterExternalMCP(url string, externalMCPID string, versionT
 		}
 		return &existing, existing.MCPToken, false, nil
 	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, "", false, fmt.Errorf("查询 MCP Server 失败: %w", err)
-	}
 
-	// 向后兼容：历史数据可能尚未设置 external_mcp_id，此时按 URL 兜底匹配并绑定 external_mcp_id
-	var byURL models.MCPServer
-	urlErr := s.db.Where("url = ? AND source = ?", url, models.MCPSourcePush).First(&byURL).Error
-	if urlErr == nil {
-		updates := map[string]interface{}{
-			"external_mcp_id": externalMCPID,
-			"version_token":   versionToken,
-		}
-		if bindErr := s.db.Model(&byURL).Updates(updates).Error; bindErr != nil {
-			return nil, "", false, fmt.Errorf("绑定 external_mcp_id 失败: %w", bindErr)
-		}
-		if reloadErr := s.db.First(&byURL, "id = ?", byURL.ID).Error; reloadErr != nil {
-			return nil, "", false, fmt.Errorf("读取 MCP Server 失败: %w", reloadErr)
-		}
-		return &byURL, byURL.MCPToken, false, nil
-	}
-	if !errors.Is(urlErr, gorm.ErrRecordNotFound) {
-		return nil, "", false, fmt.Errorf("按 URL 查询 MCP Server 失败: %w", urlErr)
-	}
-
-	// 调用 MCP URL 拉取信息
+	// 首次注册（不带 mcp_token）
 	s.log.Info("正在从 MCP URL 拉取信息: %s", url)
 	parsed, err := ParseServerFromURL(url)
 	if err != nil {
@@ -117,7 +93,6 @@ func (s *Service) RegisterExternalMCP(url string, externalMCPID string, versionT
 		Config:        config,
 		Enabled:       true,
 		Source:        models.MCPSourcePush,
-		ExternalMCPID: externalMCPID,
 		MCPToken:      token,
 		VersionToken:  versionToken,
 		LastHeartbeat: &now,

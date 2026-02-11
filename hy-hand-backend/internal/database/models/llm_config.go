@@ -17,6 +17,7 @@ type LLMConfig struct {
 	Provider     string    `gorm:"type:varchar(100);not null" json:"provider"` // "openai", "anthropic", "gemini", "qwen", "claude"
 	APIKey       string    `gorm:"type:text" json:"-"`                         // 加密存储，不返回给前端
 	BaseURL      string    `gorm:"type:varchar(255)" json:"base_url"`          // 可选，某些提供商需要自定义 Base URL
+	ProxyURL     string    `gorm:"type:varchar(255)" json:"proxy_url"`         // 可选，HTTP/SOCKS5 代理地址（如 http://127.0.0.1:7890）
 	Model        string    `gorm:"type:varchar(255);not null" json:"model"`
 	ModelType    string    `gorm:"type:varchar(50);default:'standard'" json:"model_type"` // "standard" 或 "agent"
 	Capabilities JSONB     `gorm:"type:jsonb" json:"capabilities"`                        // 模型能力: ["chat", "vision", "thinking", "deep_research"]

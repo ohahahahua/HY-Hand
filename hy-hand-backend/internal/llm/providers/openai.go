@@ -35,11 +35,16 @@ func NewOpenAIClient(config llm.ClientConfig) (llm.Client, error) {
 		baseURL = "https://api.openai.com/v1"
 	}
 
+	httpClient, err := llm.NewHTTPClient(config.ProxyURL, 0)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create HTTP client with proxy: %w", err)
+	}
+
 	return &OpenAIClient{
 		apiKey:  config.APIKey,
 		baseURL: baseURL,
 		model:   config.Model,
-		client:  &http.Client{},
+		client:  httpClient,
 	}, nil
 }
 

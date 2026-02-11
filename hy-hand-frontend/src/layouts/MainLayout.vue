@@ -121,7 +121,7 @@ onUnmounted(() => {
 
 // 菜单路由
 const menuRoutes = computed(() => {
-  return router.getRoutes().filter(r => r.meta?.title && r.path !== '/')
+  return router.getRoutes().filter(r => r.meta?.title && r.path !== '/' && !r.meta?.hidden)
 })
 
 // 当前激活的菜单

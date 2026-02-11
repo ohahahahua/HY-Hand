@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -24,6 +25,14 @@ type QwenClient struct {
 
 // NewQwenClient 创建通义千问客户端
 func NewQwenClient(config llm.ClientConfig) (llm.Client, error) {
+	// 调试日志：打印客户端创建参数
+	maskedKey := config.APIKey
+	if len(maskedKey) > 8 {
+		maskedKey = maskedKey[:4] + "****" + maskedKey[len(maskedKey)-4:]
+	}
+	log.Printf("[NewQwenClient] Provider: %s, Model: %s, BaseURL: %q, ProxyURL: %q, APIKey(masked): %s (len=%d)",
+		config.Provider, config.Model, config.BaseURL, config.ProxyURL, maskedKey, len(config.APIKey))
+
 	baseURL := config.BaseURL
 	if baseURL == "" {
 		baseURL = "https://dashscope.aliyuncs.com/api/v1"
@@ -40,12 +49,17 @@ func NewQwenClient(config llm.ClientConfig) (llm.Client, error) {
 			return NewOpenAIClient(compatConfig)
 		}
 	}
+	httpClient, err := llm.NewHTTPClient(config.ProxyURL, 60*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create HTTP client with proxy: %w", err)
+	}
+
 	return &QwenClient{
 		apiKey:  config.APIKey,
 		baseURL: baseURL,
 		model:   config.Model,
 		config:  config.Options,
-		client:  &http.Client{Timeout: 60 * time.Second},
+		client:  httpClient,
 	}, nil
 }
 
@@ -187,6 +201,15 @@ func (c *QwenClient) Chat(ctx context.Context, messages []llm.Message, options *
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 
+	// 调试日志：打印请求信息
+	maskedKey := c.apiKey
+	if len(maskedKey) > 8 {
+		maskedKey = maskedKey[:4] + "****" + maskedKey[len(maskedKey)-4:]
+	}
+	log.Printf("[Qwen Chat] URL: %s", url)
+	log.Printf("[Qwen Chat] Model: %s, BaseURL: %s", c.model, c.baseURL)
+	log.Printf("[Qwen Chat] API Key (masked): %s (len=%d)", maskedKey, len(c.apiKey))
+
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
@@ -198,7 +221,9 @@ func (c *QwenClient) Chat(ctx context.Context, messages []llm.Message, options *
 		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 
+	log.Printf("[Qwen Chat] Response status: %d", resp.StatusCode)
 	if resp.StatusCode != http.StatusOK {
+		log.Printf("[Qwen Chat] Response body: %s", string(body))
 		return nil, fmt.Errorf("API error (status %d): %s", resp.StatusCode, string(body))
 	}
 

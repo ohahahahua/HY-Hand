@@ -133,6 +133,7 @@ func (s *ConfigService) CreateClientFromConfig(configID string) (Client, error) 
 		Provider: config.Provider,
 		APIKey:   config.APIKey,
 		BaseURL:  config.BaseURL,
+		ProxyURL: config.ProxyURL,
 		Model:    config.Model,
 		Options:  config.Parameters,
 	})
@@ -149,6 +150,7 @@ func (s *ConfigService) GetDefaultClient() (Client, error) {
 		Provider: config.Provider,
 		APIKey:   config.APIKey,
 		BaseURL:  config.BaseURL,
+		ProxyURL: config.ProxyURL,
 		Model:    config.Model,
 		Options:  config.Parameters,
 	})

@@ -24,28 +24,14 @@ func NewMCPExternalHandler(mcpService *mcp.Service) *MCPExternalHandler {
 
 // RegisterRequest 注册请求
 type RegisterRequest struct {
-	URL           string `json:"url" binding:"required"`
-	ExternalMCPID string `json:"external_mcp_id" binding:"required"`
-	VersionToken  string `json:"version_token"`
+	URL          string `json:"url" binding:"required"`
+	MCPToken     string `json:"mcp_token"`     // 可选：带上则为幂等重注册
+	VersionToken string `json:"version_token"`
 }
 
 // HeartbeatRequest 心跳请求
 type HeartbeatRequest struct {
 	VersionToken string `json:"version_token" binding:"required"`
-}
-
-// IssueID 签发外部 MCP 唯一身份 ID
-// POST /api/external/mcp/issue-id
-// Header: X-API-Key: <全局API Key>
-func (h *MCPExternalHandler) IssueID(c *gin.Context) {
-	externalMCPID := h.mcpService.IssueExternalMCPID()
-	c.JSON(http.StatusOK, gin.H{
-		"code":    0,
-		"message": "issued",
-		"data": gin.H{
-			"external_mcp_id": externalMCPID,
-		},
-	})
 }
 
 // Register 外部 MCP 注册
@@ -79,7 +65,7 @@ func (h *MCPExternalHandler) Register(c *gin.Context) {
 		return
 	}
 
-	log.Printf("[MCP Register] Parsed request: url=%s, external_mcp_id=%s, version_token=%s", req.URL, req.ExternalMCPID, req.VersionToken)
+	log.Printf("[MCP Register] Parsed request: url=%s, has_token=%v, version_token=%s", req.URL, req.MCPToken != "", req.VersionToken)
 
 	// 基本 URL 校验
 	if req.URL == "" {
@@ -92,7 +78,7 @@ func (h *MCPExternalHandler) Register(c *gin.Context) {
 
 	// 注册
 	log.Printf("[MCP Register] Calling RegisterExternalMCP...")
-	server, mcpToken, created, err := h.mcpService.RegisterExternalMCP(req.URL, req.ExternalMCPID, req.VersionToken)
+	server, mcpToken, created, err := h.mcpService.RegisterExternalMCP(req.URL, req.MCPToken, req.VersionToken)
 	if err != nil {
 		log.Printf("[MCP Register] RegisterExternalMCP failed: %v", err)
 		c.JSON(http.StatusBadGateway, gin.H{
@@ -112,13 +98,11 @@ func (h *MCPExternalHandler) Register(c *gin.Context) {
 		"code":    0,
 		"message": message,
 		"data": gin.H{
-			"mcp_id":          server.ID,
-			"external_mcp_id": server.ExternalMCPID,
-			"mcp_token":       mcpToken,
-			"name":            server.Name,
-			"description":     server.Description,
-			"tools_count":     server.ToolsCount,
-			"created":         created,
+			"mcp_token":   mcpToken,
+			"name":        server.Name,
+			"description": server.Description,
+			"tools_count": server.ToolsCount,
+			"created":     created,
 		},
 	})
 }
@@ -182,16 +166,14 @@ func (h *MCPExternalHandler) GetInfo(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"code": 0,
 		"data": gin.H{
-			"mcp_id":          server.ID,
-			"external_mcp_id": server.ExternalMCPID,
-			"name":            server.Name,
-			"description":     server.Description,
-			"url":             server.URL,
-			"enabled":         server.Enabled,
-			"version_token":   server.VersionToken,
-			"tools_count":     server.ToolsCount,
-			"last_heartbeat":  server.LastHeartbeat,
-			"registered_at":   server.CreatedAt,
+			"name":           server.Name,
+			"description":    server.Description,
+			"url":            server.URL,
+			"enabled":        server.Enabled,
+			"version_token":  server.VersionToken,
+			"tools_count":    server.ToolsCount,
+			"last_heartbeat": server.LastHeartbeat,
+			"registered_at":  server.CreatedAt,
 		},
 	})
 }
@@ -226,7 +208,7 @@ func (h *MCPExternalHandler) APIDocs(c *gin.Context) {
 		"title":            "HY-Hand MCP 外部注册 API",
 		"version":          "1.0",
 		"protocol_version": "1.0",
-		"description":      "外部 MCP Server 通过此 API 主动注册到 HY-Hand 平台。平台先签发 external_mcp_id，MCP 后续携带该稳定身份注册。注册后平台会调用 MCP URL 通过标准 MCP 协议（initialize + tools/list）拉取信息。",
+		"description":      "外部 MCP Server 通过此 API 主动注册到 HY-Hand 平台。注册后平台会调用 MCP URL 通过标准 MCP 协议（initialize + tools/list）拉取信息，并返回 mcp_token 作为唯一凭证。",
 		"base_url":         "/api/external/mcp",
 		"authentication": gin.H{
 			"register": gin.H{
@@ -244,46 +226,20 @@ func (h *MCPExternalHandler) APIDocs(c *gin.Context) {
 		"endpoints": []gin.H{
 			{
 				"method":      "POST",
-				"path":        "/api/external/mcp/issue-id",
-				"summary":     "签发 external_mcp_id",
-				"description": "由平台签发外部 MCP 的稳定身份 ID。MCP 端需持久化保存，并在后续 register 请求中携带。",
-				"auth":        "X-API-Key",
-				"responses": []gin.H{
-					{
-						"status":      200,
-						"description": "签发成功",
-						"example": gin.H{
-							"code":    0,
-							"message": "issued",
-							"data": gin.H{
-								"external_mcp_id": "550e8400-e29b-41d4-a716-446655440000",
-							},
-						},
-					},
-					{
-						"status":      401,
-						"description": "API Key 无效",
-						"example":     gin.H{"code": 1001, "message": "API Key 无效"},
-					},
-				},
-			},
-			{
-				"method":      "POST",
 				"path":        "/api/external/mcp/register",
 				"summary":     "注册 MCP Server",
-				"description": "外部 MCP 提交 external_mcp_id 和 URL，HY-Hand 通过标准 MCP 协议从该 URL 拉取信息并注册。同一 external_mcp_id 重复注册为幂等操作（URL 变化时自动更新）。",
+				"description": "首次注册只需提交 URL，平台返回 mcp_token 作为唯一凭证。携带 mcp_token 重复注册为幂等操作（URL 变化时自动更新）。",
 				"auth":        "X-API-Key",
 				"request_body": gin.H{
 					"content_type": "application/json",
 					"fields": []gin.H{
-						{"name": "external_mcp_id", "type": "string", "required": true, "description": "平台签发的外部 MCP 稳定身份 ID"},
 						{"name": "url", "type": "string", "required": true, "description": "MCP Server 的可访问 URL（允许变更）"},
+						{"name": "mcp_token", "type": "string", "required": false, "description": "首次注册返回的 mcp_token，携带则为幂等重注册"},
 						{"name": "version_token", "type": "string", "required": false, "description": "当前版本标识，用于后续变更检测"},
 					},
 					"example": gin.H{
-						"external_mcp_id": "550e8400-e29b-41d4-a716-446655440000",
-						"url":             "https://my-mcp-server.example.com/mcp",
-						"version_token":   "v1-abc123def",
+						"url":           "https://my-mcp-server.example.com/mcp",
+						"version_token": "v1-abc123def",
 					},
 				},
 				"responses": []gin.H{
@@ -294,13 +250,11 @@ func (h *MCPExternalHandler) APIDocs(c *gin.Context) {
 							"code":    0,
 							"message": "registered",
 							"data": gin.H{
-								"mcp_id":          "mcp-xxxx-xxxx",
-								"external_mcp_id": "550e8400-e29b-41d4-a716-446655440000",
-								"mcp_token":       "64位十六进制字符串",
-								"name":            "My MCP Server",
-								"description":     "A powerful tool server",
-								"tools_count":     5,
-								"created":         true,
+								"mcp_token":   "64位十六进制字符串",
+								"name":        "My MCP Server",
+								"description": "A powerful tool server",
+								"tools_count": 5,
+								"created":     true,
 							},
 						},
 					},
@@ -370,16 +324,14 @@ func (h *MCPExternalHandler) APIDocs(c *gin.Context) {
 						"example": gin.H{
 							"code": 0,
 							"data": gin.H{
-								"mcp_id":          "mcp-xxxx-xxxx",
-								"external_mcp_id": "550e8400-e29b-41d4-a716-446655440000",
-								"name":            "My MCP Server",
-								"description":     "A powerful tool server",
-								"url":             "https://my-mcp-server.example.com/mcp",
-								"enabled":         true,
-								"version_token":   "v1-abc123def",
-								"tools_count":     5,
-								"last_heartbeat":  "2026-02-10T12:00:00Z",
-								"registered_at":   "2026-02-10T10:00:00Z",
+								"name":           "My MCP Server",
+								"description":    "A powerful tool server",
+								"url":            "https://my-mcp-server.example.com/mcp",
+								"enabled":        true,
+								"version_token":  "v1-abc123def",
+								"tools_count":    5,
+								"last_heartbeat": "2026-02-10T12:00:00Z",
+								"registered_at":  "2026-02-10T10:00:00Z",
 							},
 						},
 					},
@@ -434,30 +386,25 @@ func (h *MCPExternalHandler) APIDocs(c *gin.Context) {
 		},
 		"quick_start": gin.H{
 			"step_1": gin.H{
-				"description": "获取 external_mcp_id（首次部署获取一次并持久化）",
-				"curl": `curl -X POST {base_url}/api/external/mcp/issue-id \
-  -H "X-API-Key: your-api-key"`,
-			},
-			"step_2": gin.H{
-				"description": "注册 MCP Server",
+				"description": "注册 MCP Server（首次注册，保存返回的 mcp_token）",
 				"curl": `curl -X POST {base_url}/api/external/mcp/register \
   -H "X-API-Key: your-api-key" \
   -H "Content-Type: application/json" \
-  -d '{"external_mcp_id": "your-issued-id", "url": "https://your-mcp.com/mcp", "version_token": "v1-init"}'`,
+  -d '{"url": "https://your-mcp.com/mcp", "version_token": "v1-init"}'`,
 			},
-			"step_3": gin.H{
+			"step_2": gin.H{
 				"description": "定期发送心跳（每60秒）",
 				"curl": `curl -X POST {base_url}/api/external/mcp/heartbeat \
   -H "Authorization: Bearer <mcp_token>" \
   -H "Content-Type: application/json" \
   -d '{"version_token": "v1-abc123"}'`,
 			},
-			"step_4": gin.H{
+			"step_3": gin.H{
 				"description": "查看注册信息",
 				"curl": `curl {base_url}/api/external/mcp/info \
   -H "Authorization: Bearer <mcp_token>"`,
 			},
-			"step_5": gin.H{
+			"step_4": gin.H{
 				"description": "下线时注销",
 				"curl": `curl -X DELETE {base_url}/api/external/mcp/unregister \
   -H "Authorization: Bearer <mcp_token>"`,

@@ -179,6 +179,18 @@ func runCustomMigrations() error {
 		log.Println("Column 'type' dropped successfully")
 	}
 
+	// 删除 mcp_servers 表中已废弃的 external_mcp_id 列及其索引
+	if DB.Migrator().HasColumn(&models.MCPServer{}, "external_mcp_id") {
+		log.Println("Dropping deprecated 'external_mcp_id' column and indexes from mcp_servers table...")
+		// 先删除依赖该列的索引
+		DB.Exec("DROP INDEX IF EXISTS idx_mcp_source_external_id")
+		DB.Exec("DROP INDEX IF EXISTS idx_mcp_external_id")
+		if err := DB.Exec("ALTER TABLE mcp_servers DROP COLUMN IF EXISTS external_mcp_id").Error; err != nil {
+			return fmt.Errorf("failed to drop external_mcp_id column: %w", err)
+		}
+		log.Println("Column 'external_mcp_id' dropped successfully")
+	}
+
 	return nil
 }
 
@@ -188,15 +200,7 @@ func runPostMigrations() error {
 		return nil
 	}
 
-	// 为 push 模式创建 external_mcp_id 的唯一约束（仅 external_mcp_id 非空时生效）
-	createUniqueIndexSQL := `
-CREATE UNIQUE INDEX IF NOT EXISTS idx_mcp_source_external_id
-ON mcp_servers (source, external_mcp_id)
-WHERE external_mcp_id <> '';
-`
-	if err := DB.Exec(createUniqueIndexSQL).Error; err != nil {
-		return fmt.Errorf("failed to create idx_mcp_source_external_id: %w", err)
-	}
+	// external_mcp_id 已废弃，不再需要相关索引
 
 	return nil
 }

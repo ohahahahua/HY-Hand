@@ -39,7 +39,7 @@ export const llmApi = {
   },
 
   // 根据 API Key 获取模型列表
-  fetchModels(data: { provider: string; api_key: string; base_url?: string }) {
+  fetchModels(data: { provider: string; api_key: string; base_url?: string; proxy_url?: string }) {
     return http.post<{ models: string[] }>('/llm/fetch-models', data)
   },
 
@@ -51,5 +51,10 @@ export const llmApi = {
   // 导入配置
   import(data: any) {
     return http.post<{ imported: number; skipped: number; errors: string[] }>('/llm/configs/import', data)
+  },
+
+  // 测试代理连通性
+  testProxy(data: { proxy_urls: string[]; target_url?: string }) {
+    return http.post<{ results: Array<{ proxy_url: string; success: boolean; latency_ms: number; error?: string }> }>('/llm/test-proxy', data)
   }
 }

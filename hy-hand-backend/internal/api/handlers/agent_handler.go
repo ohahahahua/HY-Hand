@@ -296,6 +296,7 @@ func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
 				Model:    llmConfig.Model,
 				APIKey:   llmConfig.APIKey,
 				BaseURL:  llmConfig.BaseURL,
+				ProxyURL: llmConfig.ProxyURL,
 				Options:  options,
 			}
 		}
@@ -334,11 +335,18 @@ func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": response})
 }
 
+// HistoryMessage 前端传递的对话历史消息
+type HistoryMessage struct {
+	Role    string `json:"role"`    // "user" 或 "assistant"
+	Content string `json:"content"`
+}
+
 // TestChatRequest 测试对话请求
 type TestChatRequest struct {
 	Message        string                   `json:"message" binding:"required"`
 	LLMConfigID    string                   `json:"llm_config_id" binding:"required"`
 	SystemPrompt   string                   `json:"system_prompt"`
+	History        []HistoryMessage         `json:"history"`         // 多轮对话历史
 	CallableAgents []map[string]interface{} `json:"callable_agents"` // 可调用的 Agent 列表
 	Stream         *bool                    `json:"stream"`          // 是否使用 SSE 流式输出，默认 true
 }
@@ -362,9 +370,21 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 		return
 	}
 
+	// 获取 LLM 配置详情（用于日志打印）
+	var llmConfigInfo *chat.LLMConfigInfo
+	if llmCfg, cfgErr := h.llmService.GetConfig(req.LLMConfigID); cfgErr == nil {
+		llmConfigInfo = &chat.LLMConfigInfo{
+			Provider: llmCfg.Provider,
+			Model:    llmCfg.Model,
+			BaseURL:  llmCfg.BaseURL,
+			ProxyURL: llmCfg.ProxyURL,
+		}
+	}
+
 	// 构建统一配置
 	cfg := &chat.ChatConfig{
 		LLMClient:      llmClient,
+		LLMConfigInfo:  llmConfigInfo,
 		SystemPrompt:   req.SystemPrompt,
 		CallableAgents: chat.CallableAgentsFromMaps(req.CallableAgents),
 		CallAgentFn:    h.callAgentViaA2A,

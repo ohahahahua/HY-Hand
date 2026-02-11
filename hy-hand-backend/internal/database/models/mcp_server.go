@@ -24,10 +24,7 @@ type MCPServer struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 
 	// 来源标识：manual（后台手动创建）/ push（外部主动注册）/ pull（平台主动拉取）
-	Source string `gorm:"type:varchar(50);default:'manual';index:idx_mcp_source;uniqueIndex:idx_mcp_source_external_id,where:external_mcp_id <> ''" json:"source"`
-
-	// 外部 MCP 稳定身份（由平台签发，MCP 端长期保存并上报）
-	ExternalMCPID string `gorm:"type:varchar(100);default:'';index:idx_mcp_external_id;uniqueIndex:idx_mcp_source_external_id,where:external_mcp_id <> ''" json:"external_mcp_id,omitempty"`
+	Source string `gorm:"type:varchar(50);default:'manual';index:idx_mcp_source" json:"source"`
 
 	// Push 模式字段
 	MCPToken      string     `gorm:"type:varchar(255);uniqueIndex:idx_mcp_token" json:"-"` // MCP 身份 Token（不返回前端）

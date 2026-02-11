@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/hy-hand/backend/internal/container"
 	"github.com/hy-hand/backend/internal/database/models"
@@ -51,23 +52,27 @@ func NewService(
 		logger.Info("Container manager initialized")
 	}
 	
-	// 服务启动时，检查所有标记为 running 的 Agent 健康状态：
-	// - 如果容器不健康：
-	//   - 普通 Agent：标记为 stopped
-	//   - 系统 Agent：尝试自动重启一次，失败则标记为 stopped
-	// - 如果 Docker 客户端不可用：保持原有行为，将 running 全部置为 stopped
+	// 服务启动时，停掉所有旧容器并将状态置为 stopped：
+	// 因为后端重启后 Registry 是全新的，旧容器无法与新 Registry 通信。
+	// 系统 Agent 后续由 AutoStartSystemAgents 创建新容器并重新注册。
 	s.reconcileAgentsOnStartup(context.Background())
 	
 	return s
 }
 
 // reconcileAgentsOnStartup 在服务启动时对 Agent 状态进行校正
-// 1. 对所有标记为 running 的 Agent 做健康检查
-// 2. 不健康的普通 Agent 标记为 stopped
-// 3. 不健康的系统 Agent 尝试自动重启一次，失败则标记为 stopped
-// 4. 如果容器管理器不可用，则退回到全部置为 stopped 的安全策略
+//
+// 核心问题：后端重启后 Registry 是全新的（内存态），但旧容器可能还活着。
+// 旧容器连接的是上一轮的 Registry，新 Registry 不认识它们。
+// 因此必须停掉旧容器，后续由 AutoStartSystemAgents 创建新容器重新注册。
+//
+// 逻辑：
+// 1. 所有标记为 running 的 Agent，停掉旧容器并标记为 stopped
+// 2. 系统 Agent 后续由 AutoStartSystemAgents 重新启动（会创建新容器并注册到新 Registry）
+// 3. 普通 Agent 保持 stopped，需用户手动上线
+// 4. 如果容器管理器不可用，直接将数据库中的 running 置为 stopped
 func (s *Service) reconcileAgentsOnStartup(ctx context.Context) {
-	// 如果容器管理器不可用，无法做健康检查，退回到原有行为
+	// 如果容器管理器不可用，直接置 stopped
 	if s.containerManager == nil {
 		result := s.db.Model(&models.Agent{}).
 			Where("status = ?", "running").
@@ -92,33 +97,23 @@ func (s *Service) reconcileAgentsOnStartup(ctx context.Context) {
 		return
 	}
 
-	s.logger.Info("Reconciling %d running agent(s) on startup", len(runningAgents))
+	s.logger.Info("Reconciling %d running agent(s) on startup: stopping old containers", len(runningAgents))
 
 	for _, ag := range runningAgents {
-		status, err := s.containerManager.GetAgentStatus(ctx, ag.ID)
-		healthy := (err == nil && status == "running")
-
-		if healthy {
-			s.logger.Info("Agent %s (%s) is healthy (container status=%s), keep running", ag.ID, ag.Name, status)
-			continue
+		// 无论容器是否还在运行，都先尝试停掉旧容器
+		// 因为旧容器连接的是旧 Registry，留着会导致状态混乱
+		s.logger.Info("Stopping old container for agent %s (%s) on startup", ag.ID, ag.Name)
+		if err := s.containerManager.StopAgent(ctx, ag.ID); err != nil {
+			// 容器可能已经不存在（AutoRemove），忽略错误
+			s.logger.Info("Old container for agent %s not found or already stopped: %v", ag.ID, err)
 		}
 
-		// 容器不健康
-		if ag.IsSystem {
-			s.logger.Warn("System agent %s (%s) is unhealthy (container status=%s, err=%v), trying to auto-start once", ag.ID, ag.Name, status, err)
-			if err := s.startAgentInContainer(ctx, &ag); err != nil {
-				s.logger.Error("Failed to auto-start system agent %s (%s): %v", ag.ID, ag.Name, err)
-				// 自动启动失败，则标记为 stopped
-				s.MarkAgentStopped(ag.ID)
-			} else {
-				s.logger.Info("System agent %s (%s) auto-started successfully on startup", ag.ID, ag.Name)
-			}
-			continue
-		}
-
-		// 普通 Agent：不健康则标记为 stopped
-		s.logger.Info("Agent %s (%s) is unhealthy (container status=%s, err=%v), marking as stopped", ag.ID, ag.Name, status, err)
+		// 标记为 stopped
 		s.MarkAgentStopped(ag.ID)
+
+		if ag.IsSystem {
+			s.logger.Info("System agent %s (%s) will be auto-started later by AutoStartSystemAgents", ag.ID, ag.Name)
+		}
 	}
 }
 
@@ -348,8 +343,12 @@ func (s *Service) ListAgentContainers(ctx context.Context) ([]container.AgentCon
 }
 
 // AutoStartSystemAgents 自动启动所有系统 Agent
-// 在服务启动后调用，让系统 Agent 自动上线
+// 在服务启动后异步调用，让系统 Agent 自动上线。
+// reconcileAgentsOnStartup 已将不健康的 Agent 标记为 stopped，本函数负责重新启动它们。
 func (s *Service) AutoStartSystemAgents(ctx context.Context) {
+	// 等待一小段时间，让 Docker 清理完旧容器、让其他服务就绪
+	time.Sleep(3 * time.Second)
+
 	var systemAgents []models.Agent
 	if err := s.db.Where("is_system = ?", true).Find(&systemAgents).Error; err != nil {
 		s.logger.Warn("Failed to query system agents for auto-start: %v", err)
@@ -364,6 +363,12 @@ func (s *Service) AutoStartSystemAgents(ctx context.Context) {
 	s.logger.Info("Auto-starting %d system agent(s)...", len(systemAgents))
 
 	for _, agent := range systemAgents {
+		// 已经在运行的跳过
+		if agent.Status == "running" {
+			s.logger.Info("System agent %s (%s) is already running, skipping", agent.Name, agent.ID)
+			continue
+		}
+
 		// 检查是否配置了 LLM（没有 LLM 配置的系统 Agent 无法正常工作，跳过）
 		llmConfigID := getString(agent.Config, "llm_config_id")
 		if llmConfigID == "" {

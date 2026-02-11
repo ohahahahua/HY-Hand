@@ -107,9 +107,10 @@ type ClientFactory interface {
 
 // ClientConfig 客户端配置
 type ClientConfig struct {
-	Provider string
-	APIKey   string
-	BaseURL  string
-	Model    string
-	Options  map[string]interface{}
+	Provider string                 `json:"provider"`
+	APIKey   string                 `json:"api_key"`
+	BaseURL  string                 `json:"base_url"`
+	ProxyURL string                 `json:"proxy_url"` // HTTP/SOCKS5 代理地址，如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080
+	Model    string                 `json:"model"`
+	Options  map[string]interface{} `json:"options"`
 }

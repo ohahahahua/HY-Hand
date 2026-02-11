@@ -2,7 +2,7 @@
 
 > 外部 MCP Server 通过此 API 主动注册到 HY-Hand 平台，实现工具自动发现和管理。
 
-- **协议版本**: 1.0
+- **协议版本**: 2.0
 - **API 前缀**: `/api/external/mcp`
 - **数据格式**: JSON
 
@@ -10,16 +10,18 @@
 
 ## 概述
 
-外部 MCP Server 通过此 API 主动注册到 HY-Hand 平台。平台先签发 `external_mcp_id`，MCP 后续携带该稳定身份注册。注册后，平台会调用 MCP URL，通过标准 MCP 协议（`initialize` + `tools/list`）自动拉取服务信息和工具列表。
+外部 MCP Server 通过此 API 主动注册到 HY-Hand 平台。注册时只需提交 URL，平台会调用 MCP URL，通过标准 MCP 协议（`initialize` + `tools/list`）自动拉取服务信息和工具列表，并返回 `mcp_token` 作为唯一凭证。
+
+MCP Server 只需保存一个 `mcp_token`，它既用于运行时操作（心跳、查询、注销），也用于重启后的幂等重注册。
 
 ### 工作流程
 
-1. **签发身份** — MCP Server 调用 `POST /issue-id` 获取 `external_mcp_id` 并持久化保存
-2. **注册** — MCP Server 调用 `POST /register` 提交 `external_mcp_id + url`
-3. **自动发现** — HY-Hand 连接 MCP URL，通过 MCP 协议获取服务名称、描述和工具列表
-4. **心跳保活** — MCP Server 定期发送心跳，保持在线状态
-5. **变更检测** — 若工具发生变更，MCP Server 更新 `version_token`，平台自动重新拉取配置
-6. **优雅下线** — MCP Server 停止前调用注销接口
+1. **注册** — MCP Server 调用 `POST /register` 提交 URL，获得 `mcp_token`
+2. **自动发现** — HY-Hand 连接 MCP URL，通过 MCP 协议获取服务名称、描述和工具列表
+3. **心跳保活** — MCP Server 定期发送心跳，保持在线状态
+4. **变更检测** — 若工具发生变更，MCP Server 更新 `version_token`，平台自动重新拉取配置
+5. **优雅下线** — MCP Server 停止前调用注销接口
+6. **重启恢复** — MCP Server 重启后携带 `mcp_token` 重新注册，平台幂等处理
 
 ---
 
@@ -33,7 +35,7 @@
 |------|------|
 | **类型** | API Key |
 | **Header** | `X-API-Key` |
-| **说明** | `issue-id` 和 `register` 阶段都需在请求头中携带平台分配的全局 API Key |
+| **说明** | 注册时需在请求头中携带平台分配的全局 API Key |
 
 ```bash
 # 示例
@@ -54,46 +56,17 @@ curl -H "X-API-Key: your-api-key-here" ...
 curl -H "Authorization: Bearer your-mcp-token" ...
 ```
 
-> **注意**: `mcp_token` 是 MCP Server 的运行身份凭证，请妥善保管。`external_mcp_id` 是 MCP 的稳定身份标识，也需要持久化保存。
+> **注意**: `mcp_token` 是 MCP Server 的唯一凭证，请妥善保管并持久化保存，用于重启后的幂等重注册和运行时操作。
 
 ---
 
 ## API 端点
 
-### POST /api/external/mcp/issue-id
-
-**签发 external_mcp_id**
-
-由平台签发外部 MCP 的稳定身份 ID。MCP 端应在首次部署时获取一次，并持久化保存用于后续所有注册请求。
-
-**认证**: `X-API-Key`
-
-#### 请求示例
-
-```bash
-curl -X POST https://your-domain.com/api/external/mcp/issue-id \
-  -H "X-API-Key: your-api-key"
-```
-
-#### 响应示例
-
-```json
-{
-  "code": 0,
-  "message": "issued",
-  "data": {
-    "external_mcp_id": "550e8400-e29b-41d4-a716-446655440000"
-  }
-}
-```
-
----
-
 ### POST /api/external/mcp/register
 
 **注册 MCP Server**
 
-外部 MCP 提交 `external_mcp_id` 和 URL，HY-Hand 通过标准 MCP 协议从该 URL 拉取信息并注册。**同一 `external_mcp_id` 重复注册为幂等操作**（URL 变化时自动更新）。
+首次注册只需提交 URL，平台返回 `mcp_token`。携带 `mcp_token` 重复注册为**幂等操作**：URL 不变则直接返回，URL 变化时自动更新。
 
 **认证**: `X-API-Key`
 
@@ -101,18 +74,32 @@ curl -X POST https://your-domain.com/api/external/mcp/issue-id \
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `external_mcp_id` | string | 是 | 平台签发的外部 MCP 稳定身份 ID |
 | `url` | string | 是 | MCP Server 的可访问 URL（允许变更） |
+| `mcp_token` | string | 否 | 首次注册返回的 mcp_token，携带则为幂等重注册 |
 | `version_token` | string | 否 | 当前版本标识，用于后续变更检测 |
 
 #### 请求示例
+
+**首次注册**（不带 mcp_token）：
 
 ```bash
 curl -X POST https://your-domain.com/api/external/mcp/register \
   -H "X-API-Key: your-api-key" \
   -H "Content-Type: application/json" \
   -d '{
-    "external_mcp_id": "550e8400-e29b-41d4-a716-446655440000",
+    "url": "https://my-mcp-server.example.com/mcp",
+    "version_token": "v1-abc123def"
+  }'
+```
+
+**重启后重注册**（带 mcp_token）：
+
+```bash
+curl -X POST https://your-domain.com/api/external/mcp/register \
+  -H "X-API-Key: your-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "mcp_token": "your-saved-mcp-token",
     "url": "https://my-mcp-server.example.com/mcp",
     "version_token": "v1-abc123def"
   }'
@@ -127,8 +114,6 @@ curl -X POST https://your-domain.com/api/external/mcp/register \
   "code": 0,
   "message": "registered",
   "data": {
-    "mcp_id": "mcp-xxxx-xxxx",
-    "external_mcp_id": "550e8400-e29b-41d4-a716-446655440000",
     "mcp_token": "a1b2c3d4e5f6...（64位十六进制字符串）",
     "name": "My MCP Server",
     "description": "A powerful tool server",
@@ -145,9 +130,7 @@ curl -X POST https://your-domain.com/api/external/mcp/register \
   "code": 0,
   "message": "already registered",
   "data": {
-    "mcp_id": "mcp-xxxx-xxxx",
-    "external_mcp_id": "550e8400-e29b-41d4-a716-446655440000",
-    "mcp_token": "a1b2c3d4e5f6...（之前的 Token）",
+    "mcp_token": "a1b2c3d4e5f6...（同一个 Token）",
     "name": "My MCP Server",
     "tools_count": 5,
     "created": false
@@ -161,6 +144,15 @@ curl -X POST https://your-domain.com/api/external/mcp/register \
 {
   "code": 1001,
   "message": "API Key 无效"
+}
+```
+
+**失败 — mcp_token 无效 (502)**:
+
+```json
+{
+  "code": 1003,
+  "message": "mcp_token 无效或记录不存在"
 }
 ```
 
@@ -254,8 +246,6 @@ curl https://your-domain.com/api/external/mcp/info \
 {
   "code": 0,
   "data": {
-    "mcp_id": "mcp-xxxx-xxxx",
-    "external_mcp_id": "550e8400-e29b-41d4-a716-446655440000",
     "name": "My MCP Server",
     "description": "A powerful tool server",
     "url": "https://my-mcp-server.example.com/mcp",
@@ -367,12 +357,12 @@ version_token = f"v1-{hash[:16]}"
 | 错误码 | 说明 |
 |--------|------|
 | `1001` | API Key 无效或缺失 |
-| `1002` | 请求参数错误（如缺少 `external_mcp_id` 或 `url`） |
-| `1003` | 无法连接到 MCP URL |
+| `1002` | 请求参数错误（如缺少 `url`） |
+| `1003` | 无法连接到 MCP URL 或 mcp_token 无效 |
 | `1004` | MCP URL 返回非标准协议响应 |
 | `1005` | 请求过于频繁（限流） |
 | `1099` | 内部服务错误 |
-| `2001` | MCP Token 无效或缺失 |
+| `2001` | MCP Token 无效或缺失（Bearer 认证失败） |
 | `2002` | MCP 记录不存在 |
 | `2003` | 版本变更时重新拉取失败 |
 
@@ -382,29 +372,21 @@ version_token = f"v1-{hash[:16]}"
 
 完整的注册和保活流程示例：
 
-### 第一步：获取 external_mcp_id（首次部署获取一次并持久化）
-
-```bash
-curl -X POST https://your-domain.com/api/external/mcp/issue-id \
-  -H "X-API-Key: your-api-key"
-```
-
-### 第二步：注册
+### 第一步：注册
 
 ```bash
 curl -X POST https://your-domain.com/api/external/mcp/register \
   -H "X-API-Key: your-api-key" \
   -H "Content-Type: application/json" \
   -d '{
-    "external_mcp_id": "your-issued-id",
     "url": "https://your-mcp.com/mcp",
     "version_token": "v1-init"
   }'
 ```
 
-注册成功后，保存返回的 `mcp_token` 用于后续操作。
+注册成功后，**持久化保存**返回的 `mcp_token`（它是你唯一需要保存的凭证）。
 
-### 第三步：定期心跳（每 60 秒）
+### 第二步：定期心跳（每 60 秒）
 
 ```bash
 curl -X POST https://your-domain.com/api/external/mcp/heartbeat \
@@ -415,18 +397,31 @@ curl -X POST https://your-domain.com/api/external/mcp/heartbeat \
   }'
 ```
 
-### 第四步：查看注册信息
+### 第三步：查看注册信息
 
 ```bash
 curl https://your-domain.com/api/external/mcp/info \
   -H "Authorization: Bearer <mcp_token>"
 ```
 
-### 第五步：优雅下线
+### 第四步：优雅下线
 
 ```bash
 curl -X DELETE https://your-domain.com/api/external/mcp/unregister \
   -H "Authorization: Bearer <mcp_token>"
+```
+
+### 重启后恢复（带 mcp_token 重注册）
+
+```bash
+curl -X POST https://your-domain.com/api/external/mcp/register \
+  -H "X-API-Key: your-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "mcp_token": "your-saved-token",
+    "url": "https://your-mcp.com/mcp",
+    "version_token": "v1-abc123"
+  }'
 ```
 
 ---
@@ -435,23 +430,24 @@ curl -X DELETE https://your-domain.com/api/external/mcp/unregister \
 
 如果你正在开发一个 MCP Server 并希望接入 HY-Hand 平台，建议在启动逻辑中加入：
 
-1. **启动时检查 `external_mcp_id`** — 本地没有就先调用 `issue-id` 获取并持久化
-2. **启动时注册** — 服务启动后调用注册接口（携带 `external_mcp_id`）
+1. **启动时注册** — 检查本地是否已有 `mcp_token`，有则带上（幂等重注册），无则首次注册
+2. **保存凭证** — 将 `mcp_token` 持久化保存（文件/数据库）
 3. **定时心跳** — 每 60 秒发送一次心跳，携带当前 `version_token`
 4. **配置变更时更新 token** — 当工具列表发生变化时，生成新的 `version_token`
 5. **关闭时注销** — 监听 `SIGTERM` / `SIGINT` 信号，优雅下线时调用注销接口
 
 ```javascript
 // Node.js 伪代码示例
-const externalMcpId = await loadOrIssueExternalMcpId(API_KEY);
-const mcpToken = await register(externalMcpId, MCP_URL, API_KEY);
+const savedToken = loadSavedToken(); // 从文件/数据库加载
+const { mcp_token } = await register(MCP_URL, API_KEY, savedToken);
+saveToken(mcp_token); // 持久化保存
 
 setInterval(() => {
-  heartbeat(mcpToken, currentVersionToken);
+  heartbeat(mcp_token, currentVersionToken);
 }, 60000);
 
 process.on('SIGTERM', async () => {
-  await unregister(mcpToken);
+  await unregister(mcp_token);
   process.exit(0);
 });
 ```

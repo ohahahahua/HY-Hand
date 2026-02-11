@@ -151,6 +151,7 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 			llm.DELETE("/configs/:id", llmHandler.DeleteConfig)
 			llm.GET("/providers", llmHandler.GetProviders)
 			llm.POST("/fetch-models", llmHandler.FetchModels)
+			llm.POST("/test-proxy", llmHandler.TestProxy)
 			llm.GET("/configs/export", llmHandler.ExportConfigs)                   // 导出所有 LLM 配置
 			llm.POST("/configs/import", llmHandler.ImportConfigs)                  // 导入 LLM 配置
 			llm.GET("/configs/:id/capabilities", llmHandler.GetConfigCapabilities) // 获取配置的能力
@@ -191,9 +192,6 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 		{
 			// API 文档（无需认证）
 			externalMCP.GET("/docs", mcpExternalHandler.APIDocs)
-
-			// 签发 external_mcp_id（需要 API Key）
-			externalMCP.POST("/issue-id", middleware.APIKeyAuth(), mcpExternalHandler.IssueID)
 
 			// 注册接口（需要 API Key）
 			externalMCP.POST("/register", middleware.APIKeyAuth(), mcpExternalHandler.Register)
@@ -240,7 +238,7 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 				"registry":     8,
 				"llm":          6,
 				"mcp":          9,
-				"mcp_external": 5,
+				"mcp_external": 4,
 				"monitoring":   11,
 				"system":       3,
 			},

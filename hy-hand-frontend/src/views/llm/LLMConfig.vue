@@ -132,6 +132,72 @@
             默认: {{ currentProviderDefaultURL }}
           </div>
         </el-form-item>
+        <el-form-item label="使用代理">
+          <div style="display: flex; align-items: center; gap: 12px;">
+            <el-switch v-model="proxyEnabled" @change="onProxyEnabledChange" />
+            <span style="color: #909399; font-size: 12px;">
+              {{ proxyEnabled ? '已开启' : '未开启' }}
+            </span>
+          </div>
+        </el-form-item>
+        <el-form-item label="代理地址" v-if="proxyEnabled">
+          <div style="display: flex; gap: 8px; width: 100%;">
+            <el-input
+              v-model="proxyHost"
+              placeholder="输入 IP:端口，如 192.168.1.3:7897"
+              style="flex: 1;"
+              @input="onProxyHostInput"
+            />
+            <el-button
+              @click="handleTestProxy"
+              :loading="testingProxy"
+              :disabled="!proxyHost"
+            >
+              测试代理
+            </el-button>
+          </div>
+          <!-- 三种协议测试结果 -->
+          <div v-if="proxyHost && hasProxyTestResults" style="margin-top: 8px;">
+            <div
+              v-for="item in generatedProxyURLs"
+              :key="item.url"
+              style="display: flex; align-items: center; gap: 8px; padding: 6px 10px; margin-bottom: 4px; border-radius: 6px;"
+              :style="{
+                background: form.proxy_url === item.url ? '#ecf5ff' : '#f5f7fa',
+                border: form.proxy_url === item.url ? '1px solid #b3d8ff' : '1px solid #ebeef5'
+              }"
+            >
+              <el-tag
+                :type="item.status === 'success' ? 'success' : item.status === 'fail' ? 'danger' : 'info'"
+                size="small"
+                style="font-family: monospace; min-width: 70px; text-align: center;"
+              >
+                {{ item.scheme }}://
+              </el-tag>
+              <span style="flex: 1; font-size: 13px; font-family: monospace; color: #606266;">
+                {{ item.url }}
+              </span>
+              <span v-if="item.status === 'success'" style="color: #67c23a; font-size: 12px; white-space: nowrap;">
+                ✓ {{ item.latency }}ms
+              </span>
+              <span v-else-if="item.status === 'fail'" style="color: #f56c6c; font-size: 12px; white-space: nowrap;">
+                ✗ 不可用
+              </span>
+              <span v-else-if="item.status === 'testing'" style="color: #909399; font-size: 12px;">
+                测试中...
+              </span>
+              <el-tag v-if="form.proxy_url === item.url" type="success" size="small" effect="dark">
+                已选用
+              </el-tag>
+            </div>
+          </div>
+          <div class="form-tip" v-if="form.proxy_url">
+            当前使用: {{ form.proxy_url }}
+          </div>
+          <div class="form-tip" v-else-if="proxyHost">
+            点击"测试代理"自动检测可用协议
+          </div>
+        </el-form-item>
         <el-form-item label="默认配置">
           <el-switch v-model="form.is_default" />
         </el-form-item>
@@ -169,6 +235,9 @@
         <el-descriptions-item label="模型">{{ detailConfig.model }}</el-descriptions-item>
         <el-descriptions-item label="Base URL">
           {{ detailConfig.base_url || '使用默认' }}
+        </el-descriptions-item>
+        <el-descriptions-item label="代理地址">
+          {{ detailConfig.proxy_url || '无' }}
         </el-descriptions-item>
         <el-descriptions-item label="默认配置">
           <el-tag :type="detailConfig.is_default ? 'success' : 'info'" size="small">
@@ -245,6 +314,122 @@ const showImportDialog = ref(false)
 const importData = ref('')
 const importing = ref(false)
 
+// 代理配置
+const proxyEnabled = ref(false)
+const proxyHost = ref('')
+const testingProxy = ref(false)
+
+// 代理测试结果
+interface ProxyURLItem {
+  scheme: string
+  url: string
+  status: '' | 'testing' | 'success' | 'fail'
+  latency: number
+}
+const proxyTestResults = ref<Record<string, { success: boolean; latency: number }>>({})
+
+// 自动生成三种协议地址
+const generatedProxyURLs = computed<ProxyURLItem[]>(() => {
+  const host = proxyHost.value.trim()
+  if (!host) return []
+  return ['http', 'https', 'socks5'].map(scheme => {
+    const url = `${scheme}://${host}`
+    const result = proxyTestResults.value[url]
+    return {
+      scheme,
+      url,
+      status: testingProxy.value ? 'testing' as const :
+              result ? (result.success ? 'success' as const : 'fail' as const) : '' as const,
+      latency: result?.latency || 0
+    }
+  })
+})
+
+// 是否有测试结果
+const hasProxyTestResults = computed(() => {
+  return testingProxy.value || Object.keys(proxyTestResults.value).length > 0
+})
+
+// 用户输入主机端口时
+const onProxyHostInput = () => {
+  const host = proxyHost.value.trim()
+  // 如果用户粘贴了完整 URL，自动拆分
+  const schemeMatch = host.match(/^(https?|socks5|socks5h):\/\/(.+)$/)
+  if (schemeMatch) {
+    proxyHost.value = schemeMatch[2]
+  }
+  // 清空旧的测试结果和选中状态，等用户点测试后自动选
+  form.proxy_url = ''
+  proxyTestResults.value = {}
+}
+
+// 测试代理连通性：并发测试三种协议，自动选最优
+const handleTestProxy = async () => {
+  const host = proxyHost.value.trim()
+  if (!host) return
+
+  testingProxy.value = true
+  proxyTestResults.value = {}
+  form.proxy_url = ''
+
+  const urls = ['http', 'https', 'socks5'].map(s => `${s}://${host}`)
+
+  try {
+    const res = await llmApi.testProxy({ proxy_urls: urls })
+    const results: Record<string, { success: boolean; latency: number }> = {}
+    for (const r of res.results) {
+      results[r.proxy_url] = { success: r.success, latency: r.latency_ms }
+    }
+    proxyTestResults.value = results
+
+    // 自动选延迟最低的成功协议
+    const successResults = res.results
+      .filter(r => r.success)
+      .sort((a, b) => a.latency_ms - b.latency_ms)
+
+    if (successResults.length > 0) {
+      form.proxy_url = successResults[0].proxy_url
+      const total = res.results.length
+      const ok = successResults.length
+      ElMessage.success(`${ok}/${total} 种协议可用，已自动选择最优: ${successResults[0].proxy_url}（${successResults[0].latency_ms}ms）`)
+    } else {
+      ElMessage.error('所有协议均不可用，请检查代理地址和端口')
+    }
+  } catch {
+    ElMessage.error('测试代理请求失败')
+  } finally {
+    testingProxy.value = false
+  }
+}
+
+// 关闭代理时清空 proxy_url
+const onProxyEnabledChange = (enabled: boolean) => {
+  if (!enabled) {
+    form.proxy_url = ''
+  } else {
+    const host = proxyHost.value.trim()
+    if (host) {
+      form.proxy_url = `http://${host}`
+    }
+  }
+}
+
+// 从完整 proxy_url 解析出主机端口（编辑回填用）
+const parseProxyURL = (url: string) => {
+  if (!url) {
+    proxyEnabled.value = false
+    proxyHost.value = ''
+    return
+  }
+  proxyEnabled.value = true
+  const match = url.match(/^(https?|socks5|socks5h):\/\/(.+)$/)
+  if (match) {
+    proxyHost.value = match[2]
+  } else {
+    proxyHost.value = url
+  }
+}
+
 // 表单
 const form = reactive({
   name: '',
@@ -252,6 +437,7 @@ const form = reactive({
   model: '',
   api_key: '',
   base_url: '',
+  proxy_url: '',
   is_default: false,
   enabled: true,  // 默认启用
   config: {}
@@ -319,22 +505,15 @@ const handleCreate = () => {
   dialogVisible.value = true
 }
 
-// API Key 失去焦点时验证
-const handleApiKeyBlur = async () => {
+// API Key 失去焦点时重置验证状态（不再自动获取模型，由用户手动点击"获取模型"按钮）
+const handleApiKeyBlur = () => {
   if (!form.api_key || !form.provider) {
     apiKeyStatus.value = 'idle'
     fetchedModels.value = []
-    return
-  }
-  
-  // 自定义提供商需要 Base URL
-  if (form.provider === 'custom' && !form.base_url) {
+  } else {
+    // 有 API Key 但未验证，提示用户手动获取
     apiKeyStatus.value = 'idle'
-    fetchedModels.value = []
-    return
   }
-
-  await validateAndFetchModels()
 }
 
 // 验证 API Key 并获取模型列表
@@ -346,7 +525,8 @@ const validateAndFetchModels = async () => {
     const result = await llmApi.fetchModels({
       provider: form.provider,
       api_key: form.api_key,
-      base_url: form.base_url || undefined
+      base_url: form.base_url || undefined,
+      proxy_url: form.proxy_url || undefined
     })
     fetchedModels.value = result.models || []
     
@@ -396,6 +576,8 @@ const handleEdit = (config: LLMConfig) => {
   form.model = config.model
   form.api_key = config.api_key
   form.base_url = config.base_url || ''
+  form.proxy_url = config.proxy_url || ''
+  parseProxyURL(form.proxy_url)
   form.is_default = config.is_default
   form.enabled = config.enabled !== false  // 兼容旧数据
   configJson.value = JSON.stringify(config.config || {}, null, 2)
@@ -685,6 +867,10 @@ const resetForm = () => {
   form.model = ''
   form.api_key = ''
   form.base_url = ''
+  form.proxy_url = ''
+  proxyEnabled.value = false
+  proxyHost.value = ''
+  proxyTestResults.value = {}
   form.is_default = false
   form.enabled = true
   form.config = {}
