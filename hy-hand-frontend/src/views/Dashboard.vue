@@ -110,19 +110,13 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue'
 import { useRouter } from 'vue-router'
-import { use } from 'echarts/core'
-import { CanvasRenderer } from 'echarts/renderers'
-import { PieChart } from 'echarts/charts'
-import { TitleComponent, TooltipComponent, LegendComponent } from 'echarts/components'
 import VChart from 'vue-echarts'
 import dayjs from 'dayjs'
 import { agentApi } from '@/api/agent'
 import { registryApi } from '@/api/registry'
 import { monitoringApi } from '@/api/monitoring'
 import type { TaskExecution } from '@/types'
-
-// 注册 ECharts 组件
-use([CanvasRenderer, PieChart, TitleComponent, TooltipComponent, LegendComponent])
+import '@/plugins/echarts'
 
 const router = useRouter()
 
@@ -222,9 +216,9 @@ const loadData = async () => {
 
     // 加载最近任务
     tasksLoading.value = true
-    const tasks = await monitoringApi.listTasks({ limit: 10 })
-    recentTasks.value = tasks
-    stats.value.tasks = tasks.length
+    const taskRes = await monitoringApi.listTasks({ limit: 10 })
+    recentTasks.value = taskRes.tasks || []
+    stats.value.tasks = taskRes.total || 0
 
     // 加载 LLM 调用统计
     const llmCalls = await monitoringApi.queryLLMCalls({ limit: 100 })

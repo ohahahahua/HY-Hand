@@ -82,7 +82,7 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 	registryHandler := handlers.NewRegistryHandler(registryService)
 	gatewayHandler := handlers.NewGatewayHandler(registryService)
 	traefikHandler := handlers.NewTraefikHandler(registryService)
-	agentHandler := handlers.NewAgentHandler(agentService, llmConfigService, registryService, mcpService)
+	agentHandler := handlers.NewAgentHandler(agentService, llmConfigService, registryService, mcpService, monitoringService)
 	deepResearchHandler := handlers.NewDeepResearchHandler(llmConfigService)
 
 	// API 路由
@@ -208,13 +208,26 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 		// 任务监控
 		monitoring := api.Group("/monitoring")
 		{
+			// 会话管理
+			monitoring.POST("/sessions", monitoringHandler.CreateSession)
+			monitoring.GET("/sessions", monitoringHandler.ListSessions)
+			monitoring.GET("/sessions/:session_id", monitoringHandler.GetSession)
+			monitoring.PATCH("/sessions/:session_id/metadata", monitoringHandler.UpdateSessionMetadata)
+			monitoring.POST("/sessions/:session_id/close", monitoringHandler.CloseSession)
+			monitoring.PUT("/sessions/:session_id/messages", monitoringHandler.SaveSessionMessages)
+			monitoring.GET("/sessions/:session_id/messages", monitoringHandler.GetSessionMessages)
+			monitoring.GET("/sessions/:session_id/graph", monitoringHandler.GetSessionGraph)
+
+			// 任务查询
 			monitoring.GET("/tasks", monitoringHandler.ListTasks)
 			monitoring.GET("/tasks/:task_id", monitoringHandler.GetTask)
 			monitoring.GET("/tasks/:task_id/agent-calls", monitoringHandler.GetAgentCalls)
 			monitoring.GET("/tasks/:task_id/llm-calls", monitoringHandler.GetLLMCalls)
+			monitoring.GET("/tasks/:task_id/tool-calls", monitoringHandler.GetToolCalls)
 			// 查询接口（不需要 task_id）
 			monitoring.GET("/agent-calls", monitoringHandler.QueryAgentCalls)
 			monitoring.GET("/llm-calls", monitoringHandler.QueryLLMCalls)
+			monitoring.GET("/tool-calls", monitoringHandler.QueryToolCalls)
 		}
 	}
 

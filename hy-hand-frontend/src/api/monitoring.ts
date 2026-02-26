@@ -1,11 +1,104 @@
 import { http } from './request'
-import type { TaskExecution, AgentCall, LLMCall } from '@/types'
+import type { TaskExecution, AgentCall, LLMCall, ToolCall } from '@/types'
+
+export interface TaskListResponse {
+  tasks: TaskExecution[]
+  total: number
+  limit: number
+  offset: number
+}
+
+// Session 会话实体（后端创建和管理）
+export interface Session {
+  id: string
+  agent_id: string
+  status: 'active' | 'closed'
+  metadata: Record<string, any> | null
+  created_at: string
+  updated_at: string
+  closed_at: string | null
+}
+
+export interface SessionSummary {
+  session_id: string
+  task_count: number
+  start_time: string
+  last_time: string
+  last_status: string
+}
+
+export interface SessionListResponse {
+  sessions: SessionSummary[]
+  total: number
+  limit: number
+  offset: number
+}
+
+export interface SessionGraphNode {
+  id: string
+  label: string
+  type: 'agent' | 'mcp'
+}
+
+export interface SessionGraphEdge {
+  source: string
+  target: string
+  type: 'a2a' | 'mcp'
+  count: number
+}
+
+export interface SessionGraphResponse {
+  session_id: string
+  tasks: TaskExecution[]
+  nodes: SessionGraphNode[]
+  edges: SessionGraphEdge[]
+}
 
 // Monitoring API
 export const monitoringApi = {
+  // 创建会话（由后端生成 SessionID）
+  createSession(data?: { agent_id?: string; metadata?: Record<string, any> }) {
+    return http.post<Session>('/monitoring/sessions', data || {})
+  },
+
+  // 获取会话详情
+  getSession(sessionId: string) {
+    return http.get<Session>(`/monitoring/sessions/${sessionId}`)
+  },
+
+  // 更新会话 Metadata
+  updateSessionMetadata(sessionId: string, metadata: Record<string, any>) {
+    return http.patch<{ message: string }>(`/monitoring/sessions/${sessionId}/metadata`, { metadata })
+  },
+
+  // 关闭会话
+  closeSession(sessionId: string) {
+    return http.post<{ message: string }>(`/monitoring/sessions/${sessionId}/close`)
+  },
+
+  // 保存会话消息（整体覆盖）
+  saveSessionMessages(sessionId: string, messages: any[]) {
+    return http.put<{ message: string }>(`/monitoring/sessions/${sessionId}/messages`, { messages })
+  },
+
+  // 获取会话消息（用于还原会话）
+  getSessionMessages(sessionId: string) {
+    return http.get<any[]>(`/monitoring/sessions/${sessionId}/messages`)
+  },
+
   // 获取任务列表
-  listTasks(params?: { status?: string; limit?: number; offset?: number }) {
-    return http.get<TaskExecution[]>('/monitoring/tasks', { params })
+  listTasks(params?: { status?: string; session_id?: string; limit?: number; offset?: number }) {
+    return http.get<TaskListResponse>('/monitoring/tasks', { params })
+  },
+
+  // 获取会话列表
+  listSessions(params?: { limit?: number; offset?: number }) {
+    return http.get<SessionListResponse>('/monitoring/sessions', { params })
+  },
+
+  // 获取会话调用关系图
+  getSessionGraph(sessionId: string) {
+    return http.get<SessionGraphResponse>(`/monitoring/sessions/${sessionId}/graph`)
   },
 
   // 获取任务详情
@@ -23,6 +116,11 @@ export const monitoringApi = {
     return http.get<LLMCall[]>(`/monitoring/tasks/${taskId}/llm-calls`)
   },
 
+  // 获取任务的工具调用
+  getToolCalls(taskId: string) {
+    return http.get<ToolCall[]>(`/monitoring/tasks/${taskId}/tool-calls`)
+  },
+
   // 查询 Agent 调用
   queryAgentCalls(params: { task_id?: string; agent_id?: string; limit?: number }) {
     return http.get<AgentCall[]>('/monitoring/agent-calls', { params })
@@ -31,5 +129,10 @@ export const monitoringApi = {
   // 查询 LLM 调用
   queryLLMCalls(params: { task_id?: string; agent_id?: string; provider?: string; limit?: number }) {
     return http.get<LLMCall[]>('/monitoring/llm-calls', { params })
+  },
+
+  // 查询工具调用
+  queryToolCalls(params: { task_id?: string; tool_type?: string; limit?: number }) {
+    return http.get<ToolCall[]>('/monitoring/tool-calls', { params })
   }
 }

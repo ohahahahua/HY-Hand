@@ -50,6 +50,18 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '任务监控', icon: 'View' }
       },
       {
+        path: 'session-monitoring',
+        name: 'SessionMonitoring',
+        component: () => import('@/views/monitoring/SessionMonitoring.vue'),
+        meta: { title: '会话监控', icon: 'Share' }
+      },
+      {
+        path: 'session-graph',
+        name: 'SessionGraph',
+        component: () => import('@/views/monitoring/SessionGraph.vue'),
+        meta: { title: '会话关系图', icon: 'Share' }
+      },
+      {
         path: 'research',
         name: 'DeepResearch',
         component: () => import('@/views/research/DeepResearch.vue'),

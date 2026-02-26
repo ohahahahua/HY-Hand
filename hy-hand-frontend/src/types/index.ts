@@ -108,13 +108,19 @@ export interface ParsedMCPServer {
 // 监控相关类型
 export interface TaskExecution {
   id: string
-  name: string
+  task_id: string
+  session_id?: string
+  user_input: string
   status: 'pending' | 'running' | 'completed' | 'failed'
   start_time: string
   end_time?: string
   duration?: number
+  root_span_id: string
   error?: string
+  result?: Record<string, any>
   created_at: string
+  // 兼容旧字段
+  name?: string
 }
 
 export interface AgentCall {
@@ -157,6 +163,25 @@ export interface LLMCall {
 export interface Message {
   role: 'system' | 'user' | 'assistant'
   content: string
+}
+
+export interface ToolCall {
+  id: string
+  task_id: string
+  span_id: string
+  parent_span_id?: string
+  tool_type: 'mcp' | 'a2a'
+  tool_name: string
+  server_url?: string
+  agent_id?: string
+  input?: Record<string, any>
+  output?: string
+  status: 'running' | 'completed' | 'failed'
+  start_time: string
+  end_time?: string
+  duration?: number
+  error?: string
+  created_at: string
 }
 
 // API 响应类型

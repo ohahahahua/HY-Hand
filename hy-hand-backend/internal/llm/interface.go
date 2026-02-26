@@ -75,15 +75,24 @@ type ToolCapableClient interface {
 	SupportsTools() bool
 }
 
+// StreamCallbacks 流式回调集合
+// [做什么] 将内容 token 和思考 token 分离回调，支持前端实时渲染思考过程
+// [关键逻辑] OnToken 推送正文内容，OnThinking 推送模型推理过程（如 DeepSeek reasoning_content）
+// [陷阱提示] 回调可能为 nil，调用前需检查；两个回调按模型输出的自然顺序触发
+type StreamCallbacks struct {
+	OnToken    func(token string) // 内容 token 回调（逐 token 推送正文）
+	OnThinking func(token string) // 思考 token 回调（逐 token 推送推理过程）
+}
+
 // StreamToolCapableClient 支持流式 + 工具调用的 LLM 客户端
 // 实现此接口后，ExecuteChat 会自动使用流式调用，逐 token 推送给前端
 type StreamToolCapableClient interface {
 	ToolCapableClient
 
 	// ChatWithToolsStream 流式带工具聊天
-	// 每收到一个内容 token 立即调用 onToken 回调
+	// 通过 callbacks 分别推送内容 token 和思考 token
 	// 返回完整的 Response（含累积的 tool_calls）供后续循环使用
-	ChatWithToolsStream(ctx context.Context, messages []Message, tools []Tool, options *Options, onToken func(token string)) (*Response, error)
+	ChatWithToolsStream(ctx context.Context, messages []Message, tools []Tool, options *Options, callbacks *StreamCallbacks) (*Response, error)
 }
 
 // Options 调用选项
@@ -93,7 +102,12 @@ type Options struct {
 	MaxTokens   int
 	TopP        float64
 	Stream      bool
-	// 其他参数...
+
+	// EnableThinking 是否开启深度思考
+	// - nil: 由模型默认行为决定（始终思考模型自动开启，混合模式走默认值）
+	// - true: 显式开启思考
+	// - false: 显式关闭思考（仅对混合模式模型有效，始终思考模型忽略此值）
+	EnableThinking *bool
 }
 
 // ClientFactory LLM 客户端工厂接口

@@ -47,8 +47,11 @@ export const agentApi = {
   test(id: string, data: { 
     message: string; 
     llm_config_id: string; 
+    session_id?: string;
     system_prompt?: string;
+    history?: Array<{ role: string; content: string }>;
     callable_agents?: Array<{ id: string; name: string; description: string }>;
+    enable_thinking?: boolean;
   }) {
     return http.post(`/agents/${id}/test`, { ...data, stream: false })
   },
@@ -59,8 +62,11 @@ export const agentApi = {
     data: {
       message: string
       llm_config_id: string
+      session_id?: string
       system_prompt?: string
+      history?: Array<{ role: string; content: string }>
       callable_agents?: Array<{ id: string; name: string; description: string }>
+      enable_thinking?: boolean  // 是否开启深度思考（仅模型支持时有效）
     },
     onEvent: (event: { type: string; data: any }) => void,
     onError?: (error: Error) => void,

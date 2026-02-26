@@ -91,6 +91,13 @@ func (c *MCPClient) postJSON(body []byte) (*http.Response, error) {
 		req.Header.Set("Mcp-Session-Id", c.sessionID)
 	}
 
+	// 打印请求信息（便于排查 MCP 调用）
+	log.Printf("[MCPClient] Request: %s %s", req.Method, req.URL.String())
+	for k, v := range req.Header {
+		log.Printf("[MCPClient]   Header: %s: %s", k, strings.Join(v, ", "))
+	}
+	log.Printf("[MCPClient]   Body: %s", string(body))
+
 	return c.httpClient.Do(req)
 }
 

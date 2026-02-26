@@ -68,6 +68,9 @@ func (c *OpenAIClient) Chat(ctx context.Context, messages []llm.Message, options
 		}
 	}
 
+	// 注入思考模式参数
+	c.injectThinkingParams(reqBody, options)
+
 	jsonData, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, err
@@ -109,6 +112,7 @@ func (c *OpenAIClient) Chat(ctx context.Context, messages []llm.Message, options
 			Role:    apiResp.Choices[0].Message.Role,
 			Content: apiResp.Choices[0].Message.Content,
 		},
+		ThinkingProcess: apiResp.Choices[0].Message.ReasoningContent,
 		TokenUsage: llm.TokenUsage{
 			PromptTokens:     apiResp.Usage.PromptTokens,
 			CompletionTokens: apiResp.Usage.CompletionTokens,
@@ -187,6 +191,9 @@ func (c *OpenAIClient) ChatWithTools(ctx context.Context, messages []llm.Message
 		}
 	}
 
+	// 注入思考模式参数
+	c.injectThinkingParams(reqBody, options)
+
 	jsonData, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, err
@@ -242,7 +249,8 @@ func (c *OpenAIClient) ChatWithTools(ctx context.Context, messages []llm.Message
 			Content:   apiResp.Choices[0].Message.Content,
 			ToolCalls: toolCalls,
 		},
-		ToolCalls: toolCalls,
+		ToolCalls:       toolCalls,
+		ThinkingProcess: apiResp.Choices[0].Message.ReasoningContent,
 		TokenUsage: llm.TokenUsage{
 			PromptTokens:     apiResp.Usage.PromptTokens,
 			CompletionTokens: apiResp.Usage.CompletionTokens,
@@ -259,7 +267,7 @@ func (c *OpenAIClient) SupportsTools() bool {
 
 // ChatWithToolsStream 流式带工具聊天（实现 StreamToolCapableClient 接口）
 // 每收到一个内容 token 立即调用 onToken；返回完整 Response（含 tool_calls）
-func (c *OpenAIClient) ChatWithToolsStream(ctx context.Context, messages []llm.Message, tools []llm.Tool, options *llm.Options, onToken func(token string)) (*llm.Response, error) {
+func (c *OpenAIClient) ChatWithToolsStream(ctx context.Context, messages []llm.Message, tools []llm.Tool, options *llm.Options, callbacks *llm.StreamCallbacks) (*llm.Response, error) {
 	// 转换消息格式（与 ChatWithTools 相同）
 	apiMessages := make([]map[string]interface{}, 0, len(messages))
 	for _, msg := range messages {
@@ -321,6 +329,9 @@ func (c *OpenAIClient) ChatWithToolsStream(ctx context.Context, messages []llm.M
 		}
 	}
 
+	// 注入思考模式参数
+	c.injectThinkingParams(reqBody, options)
+
 	jsonData, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, err
@@ -345,16 +356,17 @@ func (c *OpenAIClient) ChatWithToolsStream(ctx context.Context, messages []llm.M
 	}
 
 	// 解析 SSE 流，累积完整响应
-	return c.parseStreamResponse(resp.Body, onToken)
+	return c.parseStreamResponse(resp.Body, callbacks)
 }
 
 // parseStreamResponse 解析 OpenAI SSE 流式响应
-func (c *OpenAIClient) parseStreamResponse(body io.Reader, onToken func(token string)) (*llm.Response, error) {
+func (c *OpenAIClient) parseStreamResponse(body io.Reader, callbacks *llm.StreamCallbacks) (*llm.Response, error) {
 	scanner := bufio.NewScanner(body)
 	// 增大缓冲区，防止大 JSON 行被截断
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	var contentBuilder strings.Builder
+	var reasoningBuilder strings.Builder // 思考过程累积
 	var role string
 	// tool calls 按 index 累积
 	toolCallMap := map[int]*openAIStreamToolCall{}
@@ -394,11 +406,20 @@ func (c *OpenAIClient) parseStreamResponse(body io.Reader, onToken func(token st
 			role = delta.Role
 		}
 
+		// 思考过程 token（reasoning_content，DeepSeek/Qwen/GLM 等）
+		// 实时推送给前端，实现思考过程的流式渲染
+		if delta.ReasoningContent != "" {
+			reasoningBuilder.WriteString(delta.ReasoningContent)
+			if callbacks != nil && callbacks.OnThinking != nil {
+				callbacks.OnThinking(delta.ReasoningContent)
+			}
+		}
+
 		// 内容 token
 		if delta.Content != "" {
 			contentBuilder.WriteString(delta.Content)
-			if onToken != nil {
-				onToken(delta.Content)
+			if callbacks != nil && callbacks.OnToken != nil {
+				callbacks.OnToken(delta.Content)
 			}
 		}
 
@@ -452,7 +473,8 @@ func (c *OpenAIClient) parseStreamResponse(body io.Reader, onToken func(token st
 			Content:   contentBuilder.String(),
 			ToolCalls: toolCalls,
 		},
-		ToolCalls: toolCalls,
+		ToolCalls:       toolCalls,
+		ThinkingProcess: reasoningBuilder.String(),
 	}, nil
 }
 
@@ -464,9 +486,10 @@ type openAIStreamChunk struct {
 	Choices []struct {
 		Index int `json:"index"`
 		Delta struct {
-			Role      string                    `json:"role,omitempty"`
-			Content   string                    `json:"content,omitempty"`
-			ToolCalls []openAIStreamToolCallDelta `json:"tool_calls,omitempty"`
+			Role             string                      `json:"role,omitempty"`
+			Content          string                      `json:"content,omitempty"`
+			ReasoningContent string                      `json:"reasoning_content,omitempty"` // DeepSeek/Qwen/GLM 思考过程
+			ToolCalls        []openAIStreamToolCallDelta `json:"tool_calls,omitempty"`
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
@@ -554,9 +577,10 @@ type OpenAIResponse struct {
 	Choices []struct {
 		Index   int `json:"index"`
 		Message struct {
-			Role      string            `json:"role"`
-			Content   string            `json:"content"`
-			ToolCalls []OpenAIToolCall  `json:"tool_calls,omitempty"`
+			Role             string            `json:"role"`
+			Content          string            `json:"content"`
+			ReasoningContent string            `json:"reasoning_content,omitempty"` // DeepSeek 等模型的思考过程
+			ToolCalls        []OpenAIToolCall  `json:"tool_calls,omitempty"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -588,6 +612,51 @@ type OpenAIFunction struct {
 	Name        string                 `json:"name"`
 	Description string                 `json:"description"`
 	Parameters  map[string]interface{} `json:"parameters"`
+}
+
+// injectThinkingParams 根据模型思考能力自动注入思考模式参数
+// 用于 Qwen（enable_thinking）、DeepSeek（thinking.type）等走 OpenAI 兼容接口的模型
+func (c *OpenAIClient) injectThinkingParams(reqBody map[string]interface{}, options *llm.Options) {
+	model := c.getModel(options)
+	// 尝试多种 provider 检测（因为 Qwen3 会被路由到 OpenAI client 作为 "custom"）
+	var cap llm.ThinkingCapability
+	for _, provider := range []string{"openai", "deepseek", "qwen", "glm", "moonshot", "custom"} {
+		cap = llm.DetectThinking(provider, model)
+		if cap.Mode != llm.ThinkingNotSupported {
+			break
+		}
+	}
+
+	if cap.Mode == llm.ThinkingNotSupported {
+		return
+	}
+
+	// 仅处理 reasoning_content 协议的模型（走 OpenAI Chat Completions 兼容接口）
+	if cap.Protocol != llm.ProtocolReasoningContent {
+		return
+	}
+
+	// 确定是否需要开启思考
+	enableThinking := true // 默认开启
+	if options != nil && options.EnableThinking != nil {
+		enableThinking = *options.EnableThinking
+	} else if cap.Mode == llm.ThinkingAlways {
+		enableThinking = true // 始终思考模型，强制开启
+	}
+	// 混合模式且用户未指定时，默认开启思考
+
+	switch cap.EnableParam {
+	case "enable_thinking":
+		// Qwen / GLM: {"enable_thinking": true}
+		reqBody["enable_thinking"] = enableThinking
+	case "thinking.type":
+		// DeepSeek: {"thinking": {"type": "enabled"}}
+		if enableThinking {
+			reqBody["thinking"] = map[string]interface{}{"type": "enabled"}
+		} else {
+			reqBody["thinking"] = map[string]interface{}{"type": "disabled"}
+		}
+	}
 }
 
 // 计算 OpenAI 成本（简化版）

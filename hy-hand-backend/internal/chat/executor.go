@@ -8,21 +8,27 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hy-hand/backend/internal/database/models"
 	"github.com/hy-hand/backend/internal/llm"
+	"github.com/hy-hand/backend/internal/monitoring"
 	"github.com/hy-hand/backend/pkg/logger"
 )
 
 // Step 统一的执行步骤（思考链 / 任务链）
 type Step struct {
-	Type      string                 `json:"type"`                // "understanding", "tool_call", "tool_result", "tool_error", "llm_call"
-	Content   string                 `json:"content,omitempty"`   // 文本内容
-	AgentID   string                 `json:"agent_id,omitempty"`  // 相关 Agent ID
-	ToolName  string                 `json:"tool_name,omitempty"` // 工具名称
-	ToolID    string                 `json:"tool_id,omitempty"`   // 工具调用 ID
-	Arguments string                 `json:"arguments,omitempty"` // 工具参数 (JSON)
-	Error     string                 `json:"error,omitempty"`     // 错误信息
-	Metadata  map[string]interface{} `json:"metadata,omitempty"`  // 扩展元数据
-	Timestamp time.Time              `json:"timestamp"`
+	Type         string                 `json:"type"`                // "understanding", "tool_call", "tool_result", "tool_error", "llm_call"
+	Content      string                 `json:"content,omitempty"`   // 文本内容
+	AgentID      string                 `json:"agent_id,omitempty"`  // 相关 Agent ID
+	ToolName     string                 `json:"tool_name,omitempty"` // 工具名称
+	ToolID       string                 `json:"tool_id,omitempty"`   // 工具调用 ID
+	Arguments    string                 `json:"arguments,omitempty"` // 工具参数 (JSON)
+	Error        string                 `json:"error,omitempty"`     // 错误信息
+	Metadata     map[string]interface{} `json:"metadata,omitempty"`  // 扩展元数据
+	Timestamp    time.Time              `json:"timestamp"`
+	TraceID      string                 `json:"trace_id,omitempty"`       // 追踪 ID（全链路唯一）
+	SpanID       string                 `json:"span_id,omitempty"`        // 当前 Span ID
+	ParentSpanID string                 `json:"parent_span_id,omitempty"` // 父 Span ID
+	DurationMs   int64                  `json:"duration_ms,omitempty"`    // 执行耗时（毫秒）
 }
 
 // ChatResult 统一的对话执行结果
@@ -61,18 +67,27 @@ type CallMCPToolFunc func(ctx context.Context, serverURL, toolName string, argum
 // 用于 SSE 流式推送等场景；不设置时 steps 仅累积在最终结果中
 type StepCallback func(step Step)
 
+// 默认历史消息上限（条数，非轮数；20 条 ≈ 10 轮对话）
+const DefaultMaxHistoryMessages = 20
+
 // ChatConfig 核心执行函数的配置
 type ChatConfig struct {
-	LLMClient      llm.Client
-	LLMConfigInfo  *LLMConfigInfo  // LLM 配置摘要（用于日志打印，可选）
-	SystemPrompt   string
-	CallableAgents []CallableAgent
-	CallAgentFn    CallAgentFunc   // 调用其他 Agent 的函数
-	MCPTools       []MCPToolRef    // MCP 工具列表（来自绑定的 MCP Server）
-	CallMCPToolFn  CallMCPToolFunc // 调用 MCP 工具的函数
-	Logger         logger.Logger
-	MaxIterations  int             // 最大迭代次数，默认 5
-	OnStep         StepCallback    // 实时步骤回调（可选，流式场景使用）
+	LLMClient          llm.Client
+	LLMConfigInfo      *LLMConfigInfo // LLM 配置摘要（用于日志打印，可选）
+	SystemPrompt       string
+	History            []llm.Message // 多轮对话历史（system prompt 和当前 user message 之间的消息）
+	MaxHistoryMessages int           // 历史消息上限（条数），0 使用默认值，-1 不限制
+	CallableAgents     []CallableAgent
+	CallAgentFn        CallAgentFunc   // 调用其他 Agent 的函数
+	MCPTools           []MCPToolRef    // MCP 工具列表（来自绑定的 MCP Server）
+	CallMCPToolFn      CallMCPToolFunc // 调用 MCP 工具的函数
+	Logger             logger.Logger
+	MaxIterations      int                 // 最大迭代次数，默认 5
+	OnStep             StepCallback        // 实时步骤回调（可选，流式场景使用）
+	MonitoringService  *monitoring.Service // 可选：注入后自动持久化调用链
+	AgentID            string              // 当前执行的 Agent ID（用于监控记录）
+	SessionID          string              // 会话 ID（用于将多轮对话聚合为一个监控会话）
+	EnableThinking     *bool               // 是否开启深度思考（nil=模型默认, true=开启, false=关闭）
 }
 
 // LLMConfigInfo LLM 配置摘要信息（仅用于日志打印）
@@ -92,10 +107,38 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 
 	maxIterations := cfg.MaxIterations
 	if maxIterations <= 0 {
-		maxIterations = 5
+		maxIterations = 20 // 默认 20 轮，支持复杂多步推理
 	}
 
 	log := cfg.Logger
+	monSvc := cfg.MonitoringService // 可选：不为 nil 时自动持久化
+
+	// === 监控入口：创建/复用 TraceContext + StartTask ===
+	var taskID string
+	var traceCtx *monitoring.TraceContext
+	// 优先复用上游传入的 TraceContext（跨 Agent 追踪场景）
+	if existing := monitoring.GetTraceContextIfExists(ctx); existing != nil {
+		traceCtx = existing
+		if log != nil {
+			log.Info("[Monitoring] Reusing upstream trace context: traceID=%s, spanID=%s", traceCtx.TraceID, traceCtx.SpanID)
+		}
+	} else {
+		ctx, traceCtx = monitoring.NewTraceContext(ctx)
+	}
+
+	if monSvc != nil {
+		task, err := monSvc.StartTask(userMessage, cfg.SessionID)
+		if err != nil {
+			if log != nil {
+				log.Error("[Monitoring] StartTask failed: %v", err)
+			}
+		} else {
+			taskID = task.TaskID
+			if log != nil {
+				log.Info("[Monitoring] Task started: taskID=%s, traceID=%s", taskID, traceCtx.TraceID)
+			}
+		}
+	}
 
 	// 打印 LLM 模型配置信息
 	if cfg.LLMConfigInfo != nil {
@@ -108,12 +151,141 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 
 	steps := []Step{}
 
-	// emitStep 记录步骤并触发实时回调
+	// emitStep 记录步骤并触发实时回调（自动注入 trace 字段）
 	emitStep := func(s Step) {
+		if traceCtx != nil {
+			s.TraceID = traceCtx.TraceID
+			s.SpanID = traceCtx.SpanID
+			if traceCtx.ParentSpanID != nil {
+				s.ParentSpanID = *traceCtx.ParentSpanID
+			}
+		}
 		steps = append(steps, s)
 		if cfg.OnStep != nil {
 			cfg.OnStep(s)
 		}
+	}
+
+	// endTaskMonitoring 在函数退出时结束任务监控
+	endTaskMonitoring := func(status string, result *ChatResult, execErr error) {
+		if monSvc == nil || taskID == "" {
+			return
+		}
+		var resultMap map[string]interface{}
+		if result != nil {
+			resultMap = map[string]interface{}{
+				"response":    result.Response,
+				"steps_count": len(result.Steps),
+			}
+		}
+		if err := monSvc.EndTask(taskID, status, resultMap, execErr); err != nil {
+			if log != nil {
+				log.Error("[Monitoring] EndTask failed: %v", err)
+			}
+		}
+	}
+
+	// LLM 调用监控辅助函数
+	monitorLLMCall := func(messages []llm.Message, callFn func() (*llm.Response, error)) (*llm.Response, error) {
+		if monSvc == nil || taskID == "" {
+			return callFn()
+		}
+
+		// 创建子 Span
+		childCtx, childTrace := monitoring.CreateChildSpan(ctx)
+		_ = childCtx // 子 context 用于后续如果需要嵌套 span
+
+		// 获取 provider / model
+		provider := cfg.LLMClient.GetProvider()
+		model := ""
+		if cfg.LLMConfigInfo != nil {
+			provider = cfg.LLMConfigInfo.Provider
+			model = cfg.LLMConfigInfo.Model
+		}
+
+		// 转换消息格式
+		dbMessages := make([]models.Message, len(messages))
+		for i, msg := range messages {
+			dbMessages[i] = models.Message{Role: msg.Role, Content: msg.Content}
+		}
+
+		llmCall, err := monSvc.StartLLMCall(childCtx, taskID, cfg.AgentID, provider, model, dbMessages)
+		if err != nil {
+			if log != nil {
+				log.Error("[Monitoring] StartLLMCall failed: %v", err)
+			}
+			return callFn()
+		}
+
+		// 执行 LLM 调用
+		resp, callErr := callFn()
+
+		// 记录结果
+		var outputMessage *models.Message
+		var thinking string
+		var tokenUsage models.TokenUsage
+		var cost float64
+
+		if resp != nil {
+			outputMessage = &models.Message{
+				Role:    resp.Message.Role,
+				Content: resp.Message.Content,
+			}
+			thinking = resp.ThinkingProcess
+			tokenUsage = models.TokenUsage{
+				PromptTokens:     resp.TokenUsage.PromptTokens,
+				CompletionTokens: resp.TokenUsage.CompletionTokens,
+				TotalTokens:      resp.TokenUsage.TotalTokens,
+			}
+			cost = resp.Cost
+		}
+
+		if endErr := monSvc.EndLLMCall(llmCall.ID, outputMessage, thinking, tokenUsage, cost, callErr); endErr != nil {
+			if log != nil {
+				log.Error("[Monitoring] EndLLMCall failed: %v", endErr)
+			}
+		}
+
+		// 将 LLM span 信息注入到后续步骤
+		_ = childTrace
+		return resp, callErr
+	}
+
+	// 工具调用监控辅助函数
+	monitorToolCall := func(toolType, toolName, serverURL, agentID string, input map[string]interface{}, callFn func() (string, error)) (string, int64) {
+		startTime := time.Now()
+		if monSvc == nil || taskID == "" {
+			result, _ := callFn()
+			return result, time.Since(startTime).Milliseconds()
+		}
+
+		// 创建子 Span
+		childCtx, _ := monitoring.CreateChildSpan(ctx)
+
+		toolCall, err := monSvc.StartToolCall(childCtx, taskID, toolType, toolName, serverURL, agentID, input)
+		if err != nil {
+			if log != nil {
+				log.Error("[Monitoring] StartToolCall failed: %v", err)
+			}
+			result, _ := callFn()
+			return result, time.Since(startTime).Milliseconds()
+		}
+
+		result, callErr := callFn()
+
+		status := "completed"
+		if callErr != nil {
+			status = "failed"
+		}
+
+		if endErr := monSvc.EndToolCall(toolCall.ID, status, result, callErr); endErr != nil {
+			if log != nil {
+				log.Error("[Monitoring] EndToolCall failed: %v", endErr)
+			}
+		}
+
+		durationMs := time.Since(startTime).Milliseconds()
+		return result, durationMs
 	}
 
 	// 构建增强的 System Prompt
@@ -121,7 +293,7 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 	if toolClient, ok := cfg.LLMClient.(llm.ToolCapableClient); ok && toolClient.SupportsTools() {
 		supportsTools = true
 	}
-	enhancedPrompt := BuildEnhancedSystemPrompt(cfg.SystemPrompt, cfg.CallableAgents, supportsTools)
+	enhancedPrompt := BuildEnhancedSystemPrompt(cfg.SystemPrompt, cfg.CallableAgents, cfg.MCPTools, supportsTools)
 	if log != nil {
 		if cfg.SystemPrompt == "" {
 			log.Info("ChatConfig.SystemPrompt: empty")
@@ -134,7 +306,7 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 		}
 	}
 
-	// 构建消息
+	// 构建消息：system prompt → 历史消息（截断） → 当前 user message
 	messages := []llm.Message{}
 	if enhancedPrompt != "" {
 		messages = append(messages, llm.Message{
@@ -142,12 +314,43 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 			Content: enhancedPrompt,
 		})
 	}
+
+	// 过滤并截断历史消息
+	var validHistory []llm.Message
+	for _, h := range cfg.History {
+		if h.Role == "user" || h.Role == "assistant" {
+			validHistory = append(validHistory, llm.Message{
+				Role:    h.Role,
+				Content: h.Content,
+			})
+		}
+	}
+
+	// 应用历史长度限制：只保留最近的 N 条消息
+	maxHistory := cfg.MaxHistoryMessages
+	if maxHistory == 0 {
+		maxHistory = DefaultMaxHistoryMessages
+	}
+	originalLen := len(validHistory)
+	if maxHistory > 0 && len(validHistory) > maxHistory {
+		validHistory = validHistory[len(validHistory)-maxHistory:]
+		// 确保截断后从 user 消息开始（避免孤立的 assistant 开头）
+		for len(validHistory) > 0 && validHistory[0].Role != "user" {
+			validHistory = validHistory[1:]
+		}
+	}
+
+	messages = append(messages, validHistory...)
 	messages = append(messages, llm.Message{
 		Role:    "user",
 		Content: userMessage,
 	})
 	if log != nil {
-		log.Info("LLM messages count: %d", len(messages))
+		truncated := originalLen - len(validHistory)
+		if truncated > 0 {
+			log.Info("LLM history truncated: %d → %d messages (dropped %d oldest)", originalLen, len(validHistory), truncated)
+		}
+		log.Info("LLM messages count: %d (history: %d)", len(messages), len(validHistory))
 		for i, msg := range messages {
 			log.Info("LLM message[%d] role=%s content:\n%s", i, msg.Role, msg.Content)
 		}
@@ -165,24 +368,40 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 
 			var response *llm.Response
 			var err error
+			var thinkingStreamed bool // 标记思考过程是否已通过流式逐 token 推送
 
 			// 如果支持流式且设置了 OnStep，走流式路径（逐 token 推送）
 			if streamClient, ok2 := cfg.LLMClient.(llm.StreamToolCapableClient); ok2 && cfg.OnStep != nil {
-				response, err = callWithRetry(ctx, log, "ChatWithToolsStream", func() (*llm.Response, error) {
-					return streamClient.ChatWithToolsStream(ctx, messages, tools, &llm.Options{}, func(token string) {
-						emitStep(Step{
-							Type:      "token",
-							Content:   token,
-							Timestamp: time.Now(),
+				thinkingStreamed = true // 标记思考过程已通过流式推送，避免后续重复发送
+				response, err = monitorLLMCall(messages, func() (*llm.Response, error) {
+					return callWithRetry(ctx, log, "ChatWithToolsStream", func() (*llm.Response, error) {
+						return streamClient.ChatWithToolsStream(ctx, messages, tools, &llm.Options{EnableThinking: cfg.EnableThinking}, &llm.StreamCallbacks{
+							OnToken: func(token string) {
+								emitStep(Step{
+									Type:      "token",
+									Content:   token,
+									Timestamp: time.Now(),
+								})
+							},
+							OnThinking: func(token string) {
+								emitStep(Step{
+									Type:      "thinking",
+									Content:   token,
+									Timestamp: time.Now(),
+								})
+							},
 						})
 					})
 				})
 			} else {
-				response, err = callWithRetry(ctx, log, "ChatWithTools", func() (*llm.Response, error) {
-					return toolClient.ChatWithTools(ctx, messages, tools, &llm.Options{})
+				response, err = monitorLLMCall(messages, func() (*llm.Response, error) {
+					return callWithRetry(ctx, log, "ChatWithTools", func() (*llm.Response, error) {
+						return toolClient.ChatWithTools(ctx, messages, tools, &llm.Options{EnableThinking: cfg.EnableThinking})
+					})
 				})
 			}
 			if err != nil {
+				endTaskMonitoring("failed", nil, err)
 				return nil, fmt.Errorf("LLM call failed: %w", err)
 			}
 			logLLMResponse(log, response)
@@ -196,15 +415,12 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 				}
 			}
 
-			// 推送思考过程（模型原生 thinking，如 DeepSeek <think>）
-			thought := normalizeThinkingContent(response.ThinkingProcess)
-			if thought == "" {
-				thought = normalizeThinkingContent(response.Message.Content)
-			}
-			if thought != "" {
+			// 推送模型原生思考过程（仅限支持 thinking 的模型，如 DeepSeek <think>）
+			// 流式路径下，thinking tokens 已通过 OnThinking 回调逐 token 推送，无需重复发送
+			if !thinkingStreamed && response.ThinkingProcess != "" {
 				emitStep(Step{
 					Type:      "thinking",
-					Content:   thought,
+					Content:   strings.TrimSpace(response.ThinkingProcess),
 					Timestamp: time.Now(),
 				})
 			}
@@ -217,10 +433,12 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 					Content:   response.Message.Content,
 					Timestamp: time.Now(),
 				})
-				return &ChatResult{
+				result := &ChatResult{
 					Response: response.Message.Content,
 					Steps:    steps,
-				}, nil
+				}
+				endTaskMonitoring("completed", result, nil)
+				return result, nil
 			}
 
 			// LLM 在调用工具的同时可能输出了思考内容（非流式场景）
@@ -242,11 +460,13 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 					// Agent 调用
 					var args callAgentToolArgs
 					agentName := tc.Name
+					targetAgentID := ""
 					if tc.ParseArguments(&args) == nil {
+						targetAgentID = strings.TrimSpace(args.AgentID)
 						if args.AgentName != "" {
 							agentName = args.AgentName
-						} else if args.AgentID != "" {
-							agentName = resolveAgentNameByID(args.AgentID, cfg.CallableAgents)
+						} else if targetAgentID != "" {
+							agentName = resolveAgentNameByID(targetAgentID, cfg.CallableAgents)
 						}
 					}
 					emitStep(Step{
@@ -256,7 +476,20 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 						Arguments: tc.Arguments,
 						Timestamp: time.Now(),
 					})
-					toolResult, step = executeCallAgentTool(ctx, tc, cfg.CallableAgents, cfg.CallAgentFn)
+
+					// 带监控的 Agent 工具调用
+					var inputMap map[string]interface{}
+					json.Unmarshal([]byte(tc.Arguments), &inputMap)
+					monResult, durationMs := monitorToolCall("a2a", agentName, "", targetAgentID, inputMap, func() (string, error) {
+						r, s := executeCallAgentTool(ctx, tc, cfg.CallableAgents, cfg.CallAgentFn)
+						step = s
+						if s.Type == "tool_error" {
+							return r, fmt.Errorf("%s", s.Error)
+						}
+						return r, nil
+					})
+					toolResult = monResult
+					step.DurationMs = durationMs
 				} else if ref, ok := mcpToolMap[tc.Name]; ok {
 					// MCP 工具调用
 					displayName := ref.ToolName
@@ -270,7 +503,20 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 						Arguments: tc.Arguments,
 						Timestamp: time.Now(),
 					})
-					toolResult, step = executeMCPTool(ctx, tc, ref, cfg.CallMCPToolFn)
+
+					// 带监控的 MCP 工具调用
+					var inputMap map[string]interface{}
+					json.Unmarshal([]byte(tc.Arguments), &inputMap)
+					monResult, durationMs := monitorToolCall("mcp", ref.ToolName, ref.ServerURL, "", inputMap, func() (string, error) {
+						r, s := executeMCPTool(ctx, tc, ref, cfg.CallMCPToolFn)
+						step = s
+						if s.Type == "tool_error" {
+							return r, fmt.Errorf("%s", s.Error)
+						}
+						return r, nil
+					})
+					toolResult = monResult
+					step.DurationMs = durationMs
 				} else {
 					// 未知工具
 					errMsg := fmt.Sprintf("unsupported tool: %s", tc.Name)
@@ -297,10 +543,15 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 		}
 
 		// 不支持 tools 时，退回到文本解析流程
-		response, err := callWithRetry(ctx, log, "Chat", func() (*llm.Response, error) {
-			return cfg.LLMClient.Chat(ctx, messages, &llm.Options{})
+		var response *llm.Response
+		var err error
+		response, err = monitorLLMCall(messages, func() (*llm.Response, error) {
+			return callWithRetry(ctx, log, "Chat", func() (*llm.Response, error) {
+				return cfg.LLMClient.Chat(ctx, messages, &llm.Options{EnableThinking: cfg.EnableThinking})
+			})
 		})
 		if err != nil {
+			endTaskMonitoring("failed", nil, err)
 			return nil, fmt.Errorf("LLM call failed: %w", err)
 		}
 		logLLMResponse(log, response)
@@ -328,9 +579,9 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 		agentCall := ParseAgentCallRequest(llmOutput)
 
 		if agentCall != nil && agentCall.Action == "call_agent" {
-			// LLM 输出中包含调用指令，推送思考内容
+			// LLM 输出中包含调用指令
 			emitStep(Step{
-				Type:      "thinking",
+				Type:      "understanding",
 				Content:   fmt.Sprintf("决定调用 Agent: %s", agentCall.AgentID),
 				Timestamp: time.Now(),
 			})
@@ -352,18 +603,38 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 				continue
 			}
 
-			agentResult, err := cfg.CallAgentFn(ctx, agentCall.AgentID, agentCall.Message)
-			if err != nil {
-				emitStep(Step{Type: "tool_error", Error: err.Error(), Timestamp: time.Now()})
+			// 带监控的 Agent 调用（非 tool calling 路径）
+			toolCallStart := time.Now()
+			var agentResult string
+			var agentErr error
+			if monSvc != nil && taskID != "" {
+				childCtx, _ := monitoring.CreateChildSpan(ctx)
+				inputMap := map[string]interface{}{"agent_id": agentCall.AgentID, "message": agentCall.Message}
+				toolCallRec, startErr := monSvc.StartToolCall(childCtx, taskID, "a2a", agentCall.AgentID, "", agentCall.AgentID, inputMap)
+				agentResult, agentErr = cfg.CallAgentFn(ctx, agentCall.AgentID, agentCall.Message)
+				if startErr == nil {
+					st := "completed"
+					if agentErr != nil {
+						st = "failed"
+					}
+					monSvc.EndToolCall(toolCallRec.ID, st, agentResult, agentErr)
+				}
+			} else {
+				agentResult, agentErr = cfg.CallAgentFn(ctx, agentCall.AgentID, agentCall.Message)
+			}
+			toolCallDuration := time.Since(toolCallStart).Milliseconds()
+
+			if agentErr != nil {
+				emitStep(Step{Type: "tool_error", Error: agentErr.Error(), DurationMs: toolCallDuration, Timestamp: time.Now()})
 				messages = append(messages, llm.Message{Role: "assistant", Content: llmOutput})
 				messages = append(messages, llm.Message{
 					Role:    "user",
-					Content: fmt.Sprintf("调用 Agent 失败: %v\n请尝试自己回答用户的问题，不要再调用 Agent。", err),
+					Content: fmt.Sprintf("调用 Agent 失败: %v\n请尝试自己回答用户的问题，不要再调用 Agent。", agentErr),
 				})
 				continue
 			}
 
-			emitStep(Step{Type: "tool_result", Content: agentResult, Timestamp: time.Now()})
+			emitStep(Step{Type: "tool_result", Content: agentResult, DurationMs: toolCallDuration, Timestamp: time.Now()})
 			messages = append(messages, llm.Message{Role: "assistant", Content: llmOutput})
 			messages = append(messages, llm.Message{
 				Role:    "user",
@@ -378,10 +649,12 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 				Content:   agentCall.Response,
 				Timestamp: time.Now(),
 			})
-			return &ChatResult{
+			result := &ChatResult{
 				Response: agentCall.Response,
 				Steps:    steps,
-			}, nil
+			}
+			endTaskMonitoring("completed", result, nil)
+			return result, nil
 		}
 
 		// 普通文本回复
@@ -390,16 +663,20 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 			Content:   llmOutput,
 			Timestamp: time.Now(),
 		})
-		return &ChatResult{
+		result := &ChatResult{
 			Response: llmOutput,
 			Steps:    steps,
-		}, nil
+		}
+		endTaskMonitoring("completed", result, nil)
+		return result, nil
 	}
 
-	return &ChatResult{
+	result := &ChatResult{
 		Response: "处理超过最大迭代次数，请简化请求后重试。",
 		Steps:    steps,
-	}, nil
+	}
+	endTaskMonitoring("completed", result, nil)
+	return result, nil
 }
 
 // ========== 工具相关 ==========
@@ -565,15 +842,11 @@ func resolveAgentNameByID(id string, agents []CallableAgent) string {
 
 // ========== System Prompt 构建 ==========
 
-// BuildEnhancedSystemPrompt 构建包含可调用 Agent 信息的 System Prompt
-// supportsTools 为 true 时，只提供 Agent 列表信息，不写 JSON 调用格式（由 tool calling 处理）
-func BuildEnhancedSystemPrompt(basePrompt string, callableAgents []CallableAgent, supportsTools bool) string {
+// BuildEnhancedSystemPrompt 构建包含可调用 Agent / MCP 工具信息的 System Prompt
+// supportsTools 为 true 时，不写 JSON 调用格式（由 tool calling 处理）
+func BuildEnhancedSystemPrompt(basePrompt string, callableAgents []CallableAgent, mcpTools []MCPToolRef, supportsTools bool) string {
 	if basePrompt == "" {
 		basePrompt = "You are a helpful assistant."
-	}
-
-	if len(callableAgents) == 0 {
-		return basePrompt
 	}
 
 	agentListStr := ""
@@ -584,23 +857,36 @@ func BuildEnhancedSystemPrompt(basePrompt string, callableAgents []CallableAgent
 		agentListStr += fmt.Sprintf("- **%s** (ID: %s): %s\n", agent.Name, agent.ID, agent.Description)
 	}
 
-	if agentListStr == "" {
+	toolListStr := ""
+	for _, tool := range mcpTools {
+		displayName := tool.ToolName
+		if tool.ServerName != "" {
+			displayName = fmt.Sprintf("%s/%s", tool.ServerName, tool.ToolName)
+		}
+		toolListStr += fmt.Sprintf("- **%s**\n", displayName)
+	}
+
+	if agentListStr == "" && toolListStr == "" {
 		return basePrompt
 	}
 
 	if supportsTools {
-		// 模型支持 function calling，只提供 Agent 信息，调用方式由 tool 定义决定
+		// 模型支持 function calling，提供可调用资源列表
 		return fmt.Sprintf(`%s
 
-## 可调用的 Agent
+## 可调用资源
 
-你可以通过 call_agent 工具调用以下 Agent 来协助完成任务：
+你可以通过工具调用以下资源来协助完成任务。
 
 %s
+%s
 当你需要某个 Agent 协助时，请使用 call_agent 工具，传入对应的 agent_id 和消息。
+当你需要生成文件或执行外部能力时，请优先使用已提供的 MCP 工具。
 当用户询问你能调用哪些 Agent 时，请直接列出上面的 Agent 信息。
+当用户询问你能调用哪些 MCP 工具时，请直接列出上面的 MCP 工具信息。
 不要自己编造 JSON 格式来调用 Agent，必须使用 call_agent 工具。
-`, basePrompt, agentListStr)
+不要声称“无法调用工具”或“没有 MCP”，如果上面存在可调用工具，请按列表如实回答。
+`, basePrompt, sectionOrFallback("## 可调用的 Agent", agentListStr, "（无）"), sectionOrFallback("## 可调用的 MCP 工具", toolListStr, "（无）"))
 	}
 
 	// 模型不支持 function calling，用 JSON 文本格式引导
@@ -637,7 +923,14 @@ func BuildEnhancedSystemPrompt(basePrompt string, callableAgents []CallableAgent
 `+"```"+`
 
 如果不需要调用其他 Agent，也可以直接回复，不使用 JSON 格式。
-`, basePrompt, agentListStr)
+`, basePrompt, sectionOrFallback("## 可调用的 Agent", agentListStr, "（无）"))
+}
+
+func sectionOrFallback(title, content, fallback string) string {
+	if strings.TrimSpace(content) == "" {
+		return fmt.Sprintf("%s\n\n%s\n", title, fallback)
+	}
+	return fmt.Sprintf("%s\n\n%s", title, content)
 }
 
 // ========== JSON 解析 ==========
@@ -708,22 +1001,6 @@ func ExtractJSONFromMarkdown(text string) string {
 	return ""
 }
 
-// normalizeThinkingContent 过滤掉 tool_code 或 JSON 指令等非思考内容
-func normalizeThinkingContent(content string) string {
-	if content == "" {
-		return ""
-	}
-	// 如果包含 tool_code 或明确的 call_agent JSON，直接丢弃
-	lower := strings.ToLower(content)
-	if strings.Contains(lower, "tool_code") ||
-		strings.Contains(lower, "call_agent") ||
-		strings.Contains(lower, "\"action\"") ||
-		strings.Contains(lower, "```json") {
-		return ""
-	}
-	return strings.TrimSpace(content)
-}
-
 // ========== SSE 流式执行 ==========
 
 // SSEWriter SSE 事件写入接口
@@ -741,7 +1018,7 @@ type FlusherWriter struct {
 }
 
 func (fw *FlusherWriter) Write(p []byte) (int, error) { return fw.W.Write(p) }
-func (fw *FlusherWriter) Flush()                       { fw.FlushFn() }
+func (fw *FlusherWriter) Flush()                      { fw.FlushFn() }
 
 // ExecuteChatSSE 以 SSE 流式方式执行对话
 // 自动设置 OnStep 回调，实时推送 steps，最后推送 final + done

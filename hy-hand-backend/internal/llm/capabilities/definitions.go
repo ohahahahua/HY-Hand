@@ -104,16 +104,34 @@ var AllCapabilities = map[string]*Capability{
 	"thinking": {
 		ID:          "thinking",
 		Name:        "深度思考",
-		Description: "支持扩展思考模式，模型会进行更深入的推理和分析，适合复杂问题",
+		Description: "支持扩展思考模式，模型会在回复前进行深度推理分析，适合复杂逻辑推理、数学计算、代码生成等任务",
 		Category:    "advanced",
-		Provider:    []string{"anthropic", "gemini", "qwen"},
-		Models:      []string{"claude-3-5-sonnet", "gemini-2.0-flash-thinking", "qwen-max"},
-		APIType:     "standard",
-		Parameters: []CapabilityParam{
-			{Name: "thinking_budget", Type: "int", Description: "思考 token 预算", Default: 10000},
-			{Name: "show_thinking", Type: "bool", Description: "是否返回思考过程", Default: false},
+		Provider:    []string{"openai", "anthropic", "gemini", "qwen", "deepseek", "custom"},
+		Models: []string{
+			// OpenAI 推理模型（始终思考）
+			"gpt-5", "gpt-5.1", "gpt-5.2", "gpt-5-mini", "gpt-5-nano",
+			"o1", "o3", "o3-mini", "o3-pro", "o4-mini",
+			// Claude（混合模式）
+			"claude-opus-4", "claude-sonnet-4", "claude-sonnet-3-7", "claude-haiku-4-5",
+			// Gemini（混合/始终）
+			"gemini-3-pro-preview", "gemini-3-flash-preview",
+			"gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-deep-think",
+			// DeepSeek（混合/仅思考）
+			"deepseek-reasoner", "deepseek-r1", "deepseek-chat",
+			// Qwen3（混合/仅思考）
+			"qwen3-235b-a22b", "qwen3-32b", "qwen3-30b-a3b", "qwen3-14b", "qwen3-8b",
+			"qwen3-max", "qwen-plus", "qwen-turbo", "qwen-flash",
+			"qwq-plus", "qwq-32b",
+			// GLM（混合模式）
+			"glm-4.5", "glm-4.6", "glm-4.7",
+			// Kimi（仅思考）
+			"kimi-k2-thinking",
 		},
-		Usage: "设置 thinking 参数启用深度思考模式",
+		APIType: "standard",
+		Parameters: []CapabilityParam{
+			{Name: "enable_thinking", Type: "bool", Description: "是否开启深度思考（混合模式模型可切换）", Default: true},
+		},
+		Usage: "通过 enable_thinking 参数控制；始终思考模型无需设置",
 	},
 	"deep_research": {
 		ID:          "deep_research",

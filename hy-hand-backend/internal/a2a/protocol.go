@@ -219,6 +219,14 @@ func ToSDKAgentCard(card *AgentCard) *sdka2a.AgentCard {
 		}
 	}
 
+	// 从 Metadata 中读取 push_notifications 配置（Agent 上线时写入）
+	pushNotifications := false
+	if card.Metadata != nil {
+		if v, ok := card.Metadata["push_notifications"].(bool); ok {
+			pushNotifications = v
+		}
+	}
+
 	return &sdka2a.AgentCard{
 		Name:        card.Name,
 		Description: card.Description,
@@ -226,7 +234,7 @@ func ToSDKAgentCard(card *AgentCard) *sdka2a.AgentCard {
 		Version:     card.Version,
 		Capabilities: sdka2a.AgentCapabilities{
 			Streaming:         false,
-			PushNotifications: false,
+			PushNotifications: pushNotifications,
 		},
 		DefaultInputModes:  []string{"text/plain"},
 		DefaultOutputModes: []string{"text/plain"},

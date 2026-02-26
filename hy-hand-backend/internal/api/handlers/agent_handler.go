@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	sdka2a "github.com/a2aproject/a2a-go/a2a"
 	"github.com/hy-hand/backend/internal/a2a"
 	"github.com/hy-hand/backend/internal/agent"
 	"github.com/hy-hand/backend/internal/chat"
@@ -20,27 +21,30 @@ import (
 	"github.com/hy-hand/backend/internal/llm"
 	"github.com/hy-hand/backend/internal/llm/capabilities"
 	"github.com/hy-hand/backend/internal/mcp"
+	"github.com/hy-hand/backend/internal/monitoring"
 	"github.com/hy-hand/backend/internal/registry"
 	"github.com/hy-hand/backend/pkg/logger"
 )
 
 // AgentHandler Agent 管理处理器
 type AgentHandler struct {
-	agentService    *agent.Service
-	llmService      *llm.ConfigService
-	registryService *registry.Service
-	mcpService      *mcp.Service
-	logger          logger.Logger
+	agentService      *agent.Service
+	llmService        *llm.ConfigService
+	registryService   *registry.Service
+	mcpService        *mcp.Service
+	monitoringService *monitoring.Service
+	logger            logger.Logger
 }
 
 // NewAgentHandler 创建 Agent 处理器
-func NewAgentHandler(agentService *agent.Service, llmService *llm.ConfigService, registryService *registry.Service, mcpService *mcp.Service) *AgentHandler {
+func NewAgentHandler(agentService *agent.Service, llmService *llm.ConfigService, registryService *registry.Service, mcpService *mcp.Service, monitoringService *monitoring.Service) *AgentHandler {
 	return &AgentHandler{
-		agentService:    agentService,
-		llmService:      llmService,
-		registryService: registryService,
-		mcpService:      mcpService,
-		logger:          logger.NewLogger("info"),
+		agentService:      agentService,
+		llmService:        llmService,
+		registryService:   registryService,
+		mcpService:        mcpService,
+		monitoringService: monitoringService,
+		logger:            logger.NewLogger("info"),
 	}
 }
 
@@ -54,7 +58,7 @@ func (h *AgentHandler) CreateAgent(c *gin.Context) {
 
 	req.ID = uuid.New().String()
 	req.Status = "stopped"
-	
+
 	if err := h.agentService.CreateAgent(&req); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -196,21 +200,21 @@ func (h *AgentHandler) StopAgent(c *gin.Context) {
 // ExecuteTask 执行任务
 func (h *AgentHandler) ExecuteTask(c *gin.Context) {
 	id := c.Param("id")
-	
+
 	var input agent.TaskInput
 	if err := c.ShouldBindJSON(&input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	
+
 	// 设置任务 ID
 	if input.TaskID == "" {
 		input.TaskID = uuid.New().String()
 	}
-	
+
 	// 将任务 ID 放入 context
 	ctx := context.WithValue(c.Request.Context(), "task_id", input.TaskID)
-	
+
 	output, err := h.agentService.ExecuteTask(ctx, id, &input)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -222,22 +226,22 @@ func (h *AgentHandler) ExecuteTask(c *gin.Context) {
 
 // AgentBootstrapResponse Agent 启动配置响应
 type AgentBootstrapResponse struct {
-	ID          string                    `json:"id"`
-	Name        string                    `json:"name"`
-	Description string                    `json:"description"`
-	Type        string                    `json:"type"`
-	Status      string                    `json:"status"`
-	Config      map[string]interface{}    `json:"config"`
-	LLMConfig   *llm.ClientConfig         `json:"llm_config,omitempty"`
-	MCPServers  []MCPServerBootstrapInfo  `json:"mcp_servers,omitempty"`
+	ID          string                   `json:"id"`
+	Name        string                   `json:"name"`
+	Description string                   `json:"description"`
+	Type        string                   `json:"type"`
+	Status      string                   `json:"status"`
+	Config      map[string]interface{}   `json:"config"`
+	LLMConfig   *llm.ClientConfig        `json:"llm_config,omitempty"`
+	MCPServers  []MCPServerBootstrapInfo `json:"mcp_servers,omitempty"`
 }
 
 // MCPServerBootstrapInfo Agent 启动时下发的 MCP Server 信息
 type MCPServerBootstrapInfo struct {
-	ID    string                  `json:"id"`
-	Name  string                  `json:"name"`
-	URL   string                  `json:"url"`
-	Tools []MCPToolBootstrapInfo  `json:"tools"`
+	ID    string                 `json:"id"`
+	Name  string                 `json:"name"`
+	URL   string                 `json:"url"`
+	Tools []MCPToolBootstrapInfo `json:"tools"`
 }
 
 // MCPToolBootstrapInfo MCP 工具信息（从 MCP Server config 中提取）
@@ -250,14 +254,14 @@ type MCPToolBootstrapInfo struct {
 // GetAgentBootstrap 获取 Agent 启动配置（供容器启动时调用）
 func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
 	id := c.Param("id")
-	
+
 	// 获取 Agent 基本信息
 	agentModel, err := h.agentService.GetAgent(id)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Agent not found"})
 		return
 	}
-	
+
 	// 构建响应
 	response := AgentBootstrapResponse{
 		ID:          agentModel.ID,
@@ -266,20 +270,20 @@ func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
 		Status:      agentModel.Status,
 		Config:      agentModel.Config,
 	}
-	
+
 	// 从 config 获取 agent 类型
 	if t, ok := agentModel.Config["type"].(string); ok && t != "" {
 		response.Type = t
 	} else {
 		response.Type = "agent"
 	}
-	
+
 	// 获取 LLM 配置
 	llmConfigID := ""
 	if id, ok := agentModel.Config["llm_config_id"].(string); ok {
 		llmConfigID = id
 	}
-	
+
 	if llmConfigID != "" {
 		llmConfig, err := h.llmService.GetConfig(llmConfigID)
 		if err == nil {
@@ -290,7 +294,7 @@ func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
 					options[k] = v
 				}
 			}
-			
+
 			response.LLMConfig = &llm.ClientConfig{
 				Provider: llmConfig.Provider,
 				Model:    llmConfig.Model,
@@ -331,13 +335,13 @@ func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
 			response.MCPServers = mcpInfos
 		}
 	}
-	
+
 	c.JSON(http.StatusOK, gin.H{"data": response})
 }
 
 // HistoryMessage 前端传递的对话历史消息
 type HistoryMessage struct {
-	Role    string `json:"role"`    // "user" 或 "assistant"
+	Role    string `json:"role"` // "user" 或 "assistant"
 	Content string `json:"content"`
 }
 
@@ -345,10 +349,13 @@ type HistoryMessage struct {
 type TestChatRequest struct {
 	Message        string                   `json:"message" binding:"required"`
 	LLMConfigID    string                   `json:"llm_config_id" binding:"required"`
+	SessionID      string                   `json:"session_id"`
 	SystemPrompt   string                   `json:"system_prompt"`
 	History        []HistoryMessage         `json:"history"`         // 多轮对话历史
 	CallableAgents []map[string]interface{} `json:"callable_agents"` // 可调用的 Agent 列表
 	Stream         *bool                    `json:"stream"`          // 是否使用 SSE 流式输出，默认 true
+	MaxIterations  int                      `json:"max_iterations"`  // 最大迭代次数，0 使用默认值
+	EnableThinking *bool                    `json:"enable_thinking"` // 是否开启深度思考（nil=模型默认, true=开启, false=关闭）
 }
 
 // TestChat 测试对话（不需要启动 Agent）
@@ -381,14 +388,34 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 		}
 	}
 
+	// 转换多轮对话历史
+	var history []llm.Message
+	for _, msg := range req.History {
+		if msg.Role == "user" || msg.Role == "assistant" {
+			history = append(history, llm.Message{
+				Role:    msg.Role,
+				Content: msg.Content,
+			})
+		}
+	}
+
+	// 构建 CallAgentFn 闭包：捕获 SessionID，从 session metadata 获取回调 URL 注入 PushConfig
+	callAgentFn := h.buildCallAgentFn(req.SessionID)
+
 	// 构建统一配置
 	cfg := &chat.ChatConfig{
-		LLMClient:      llmClient,
-		LLMConfigInfo:  llmConfigInfo,
-		SystemPrompt:   req.SystemPrompt,
-		CallableAgents: chat.CallableAgentsFromMaps(req.CallableAgents),
-		CallAgentFn:    h.callAgentViaA2A,
-		Logger:         h.logger,
+		LLMClient:         llmClient,
+		LLMConfigInfo:     llmConfigInfo,
+		SystemPrompt:      req.SystemPrompt,
+		History:           history,
+		CallableAgents:    chat.CallableAgentsFromMaps(req.CallableAgents),
+		CallAgentFn:       callAgentFn,
+		Logger:            h.logger,
+		MaxIterations:     req.MaxIterations,
+		MonitoringService: h.monitoringService,
+		AgentID:           agentID,
+		SessionID:         req.SessionID,
+		EnableThinking:    req.EnableThinking,
 	}
 
 	// 加载 Agent 绑定的 MCP Server 及其工具
@@ -508,26 +535,59 @@ func (h *AgentHandler) extractToolsFromConfig(config models.JSONB) []mcp.ToolInf
 	return tools
 }
 
-// callAgentViaA2A 通过 A2A 调用已上线的 Agent（供核心执行函数使用）
-func (h *AgentHandler) callAgentViaA2A(ctx context.Context, agentID, message string) (string, error) {
-	if agentID == "" {
-		return "", fmt.Errorf("agent_id is empty")
-	}
+// buildCallAgentFn 构建 A2A 调用闭包
+// [做什么] 根据 SessionID 生成 CallAgentFunc：如果 session metadata 中有回调 URL，自动注入 PushConfig
+// [关键逻辑] 闭包捕获 sessionID，每次调用时查询 session metadata 获取 callback_url
+// [陷阱提示] session 不存在或没有 callback_url 时降级为普通 A2A 调用，不会报错
+func (h *AgentHandler) buildCallAgentFn(sessionID string) chat.CallAgentFunc {
+	return func(ctx context.Context, agentID, message string) (string, error) {
+		if agentID == "" {
+			return "", fmt.Errorf("agent_id is empty")
+		}
 
-	// 只允许调用已上线的 Agent
-	agentCard, err := h.registryService.GetAgent(agentID)
-	if err != nil || agentCard == nil || agentCard.Endpoint == "" {
-		return "", fmt.Errorf("agent '%s' is not running or not registered", agentID)
-	}
+		// 只允许调用已上线的 Agent
+		agentCard, err := h.registryService.GetAgent(agentID)
+		if err != nil || agentCard == nil || agentCard.Endpoint == "" {
+			return "", fmt.Errorf("agent '%s' is not running or not registered", agentID)
+		}
 
-	log.Printf("[CallAgent] Agent %s is running, calling via A2A: %s", agentID, agentCard.Endpoint)
-	a2aURL := strings.TrimRight(agentCard.Endpoint, "/") + "/a2a"
-	result, err := a2a.CallAgent(ctx, a2aURL, message, h.logger)
-	if err != nil {
-		return "", fmt.Errorf("failed to call agent via A2A: %w", err)
-	}
+		a2aURL := strings.TrimRight(agentCard.Endpoint, "/") + "/a2a"
 
-	return result, nil
+		// 尝试从 session metadata 获取回调 URL
+		var pushConfig *sdka2a.PushConfig
+		if sessionID != "" && h.monitoringService != nil {
+			session, err := h.monitoringService.GetSession(sessionID)
+			if err == nil && session != nil && session.Metadata != nil {
+				if callbackURL, ok := session.Metadata["callback_url"].(string); ok && callbackURL != "" {
+					pushConfig = &sdka2a.PushConfig{
+						URL: callbackURL,
+					}
+					// 可选：从 metadata 中读取认证信息
+					if token, ok := session.Metadata["callback_token"].(string); ok && token != "" {
+						pushConfig.Token = token
+					}
+					if authScheme, ok := session.Metadata["callback_auth_scheme"].(string); ok && authScheme != "" {
+						if authCredentials, ok := session.Metadata["callback_auth_credentials"].(string); ok && authCredentials != "" {
+							pushConfig.Auth = &sdka2a.PushAuthInfo{
+								Schemes:     []string{authScheme},
+								Credentials: authCredentials,
+							}
+						}
+					}
+					log.Printf("[CallAgent] Push notification enabled for session %s -> %s", sessionID, callbackURL)
+				}
+			}
+		}
+
+		// 有 PushConfig 则使用 push 模式，否则普通调用
+		if pushConfig != nil {
+			log.Printf("[CallAgent] Agent %s via A2A with push: %s", agentID, a2aURL)
+			return a2a.CallAgentWithPush(ctx, a2aURL, message, pushConfig, h.logger)
+		}
+
+		log.Printf("[CallAgent] Agent %s via A2A: %s", agentID, a2aURL)
+		return a2a.CallAgent(ctx, a2aURL, message, h.logger)
+	}
 }
 
 // ExportAgents 导出所有 Agent
@@ -730,7 +790,7 @@ func (h *AgentHandler) ResetSystemAgentConfig(c *gin.Context) {
 	if agent.Config == nil {
 		agent.Config = models.JSONB{}
 	}
-	
+
 	// 复制默认配置，但保留 llm_config_id
 	llmConfigID := agent.Config["llm_config_id"]
 	agent.Config = defaultConfig
@@ -780,9 +840,9 @@ func (h *AgentHandler) ExtractCapabilities(c *gin.Context) {
 	}
 	if llmConfigID == "" {
 		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"error":   "系统 Agent 未配置 LLM",
-			"code":    "SYSTEM_AGENT_NO_LLM",
-			"message": "请先为「" + systemAgent.Name + "」配置 LLM",
+			"error":    "系统 Agent 未配置 LLM",
+			"code":     "SYSTEM_AGENT_NO_LLM",
+			"message":  "请先为「" + systemAgent.Name + "」配置 LLM",
 			"agent_id": systemAgent.ID,
 		})
 		return
@@ -815,7 +875,7 @@ func (h *AgentHandler) ExtractCapabilities(c *gin.Context) {
 	log.Printf("[ExtractCapabilities] Calling agent %s via /api/chat: %s", agentCard.ID, agentCard.Endpoint)
 
 	chatURL := strings.TrimRight(agentCard.Endpoint, "/") + "/api/chat"
-	
+
 	// 构造请求体
 	requestBody := map[string]interface{}{
 		"message": message,
@@ -946,22 +1006,22 @@ func (h *AgentHandler) GetModelCapabilities(c *gin.Context) {
 	description := capabilities.GenerateAgentCapabilityDescription(config.Provider, config.Model)
 
 	c.JSON(http.StatusOK, gin.H{
-		"capabilities":        agentCaps,
-		"description":         description,
-		"source":              "predefined", // 标识来源是预定义的
-		"provider":            config.Provider,
-		"model":               config.Model,
+		"capabilities":          agentCaps,
+		"description":           description,
+		"source":                "predefined", // 标识来源是预定义的
+		"provider":              config.Provider,
+		"model":                 config.Model,
 		"detailed_capabilities": caps, // 返回详细的能力定义（包含参数、示例等）
 	})
 }
 
 // GetAgentCapabilitiesRequest 获取 Agent 能力请求
 type GetAgentCapabilitiesRequest struct {
-	LLMConfigID      string `json:"llm_config_id"`                 // LLM 配置 ID（用于获取模型能力）
-	SystemPrompt     string `json:"system_prompt,omitempty"`       // 系统提示词（用于提取自定义能力）
-	ExtractLLMID     string `json:"extract_llm_id,omitempty"`      // 用于提取能力的 LLM 配置 ID
-	IncludePredefined bool  `json:"include_predefined"`            // 是否包含预定义能力
-	IncludeCustom    bool   `json:"include_custom"`                // 是否提取自定义能力
+	LLMConfigID       string `json:"llm_config_id"`            // LLM 配置 ID（用于获取模型能力）
+	SystemPrompt      string `json:"system_prompt,omitempty"`  // 系统提示词（用于提取自定义能力）
+	ExtractLLMID      string `json:"extract_llm_id,omitempty"` // 用于提取能力的 LLM 配置 ID
+	IncludePredefined bool   `json:"include_predefined"`       // 是否包含预定义能力
+	IncludeCustom     bool   `json:"include_custom"`           // 是否提取自定义能力
 }
 
 // GetAgentCapabilitiesCombined 综合获取 Agent 能力

@@ -86,9 +86,11 @@ func AutoMigrate() error {
 		&models.MCPServer{},
 		&models.Agent{},
 		&models.AgentMCPServerBinding{},
+		&models.Session{},
 		&models.TaskExecution{},
 		&models.AgentCall{},
 		&models.LLMCall{},
+		&models.ToolCall{},
 	)
 	if err != nil {
 		return err

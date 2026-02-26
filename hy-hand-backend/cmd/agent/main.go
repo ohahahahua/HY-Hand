@@ -16,7 +16,10 @@ import (
 	"github.com/hy-hand/backend/internal/chat"
 	"github.com/hy-hand/backend/internal/llm"
 	"github.com/hy-hand/backend/internal/mcp"
+	"github.com/hy-hand/backend/internal/monitoring"
 	"github.com/hy-hand/backend/pkg/logger"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 
 	// 导入 providers 包以触发 init() 注册
 	_ "github.com/hy-hand/backend/internal/llm/providers"
@@ -95,6 +98,39 @@ func main() {
 		log.Info("LLM client created: provider=%s, model=%s", config.LLMConfig.Provider, config.LLMConfig.Model)
 	}
 
+	// 连接数据库（用于监控数据持久化）
+	var monitoringService *monitoring.Service
+	if dbHost := os.Getenv("DB_HOST"); dbHost != "" {
+		dbPort := os.Getenv("DB_PORT")
+		if dbPort == "" {
+			dbPort = "5432"
+		}
+		dbUser := os.Getenv("DB_USER")
+		if dbUser == "" {
+			dbUser = "postgres"
+		}
+		dbPassword := os.Getenv("DB_PASSWORD")
+		if dbPassword == "" {
+			dbPassword = "postgres"
+		}
+		dbName := os.Getenv("DB_NAME")
+		if dbName == "" {
+			dbName = "hy_hand"
+		}
+
+		dsn := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
+			dbHost, dbPort, dbUser, dbPassword, dbName)
+		db, dbErr := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+		if dbErr != nil {
+			log.Warn("Failed to connect database for monitoring (non-fatal): %v", dbErr)
+		} else {
+			monitoringService = monitoring.NewService(db)
+			log.Info("Monitoring service initialized (DB: %s@%s:%s/%s)", dbUser, dbHost, dbPort, dbName)
+		}
+	} else {
+		log.Info("DB_HOST not set, monitoring persistence disabled")
+	}
+
 	// 诊断：打印 bootstrap 中的 MCP Server 信息
 	log.Info("Bootstrap MCP Servers: %d servers", len(config.MCPServers))
 	for i, srv := range config.MCPServers {
@@ -116,7 +152,7 @@ func main() {
 	}
 
 	// 创建业务处理器
-	handler := NewAgentMessageHandler(agentID, config.Name, llmClient, llmConfigInfo, config.Config, apiBaseURL, log, config.MCPServers)
+	handler := NewAgentMessageHandler(agentID, config.Name, llmClient, llmConfigInfo, config.Config, apiBaseURL, log, config.MCPServers, monitoringService)
 
 	// 创建 A2A 适配器
 	executor := a2apkg.NewAgentExecutorAdapter(handler, log)
@@ -128,13 +164,20 @@ func main() {
 	agentURL := fmt.Sprintf("%s/agents/%s", externalURLBase, agentID)
 	log.Info("Agent URL (external): %s", agentURL)
 
+	// 从 Agent 配置读取 push_notifications（可选）
+	pushNotifications := false
+	if pn, ok := config.Config["push_notifications"].(bool); ok {
+		pushNotifications = pn
+	}
+
 	// 创建 A2A 服务端配置
 	serverConfig := &a2apkg.AgentConfig{
-		ID:          agentID,
-		Name:        config.Name,
-		Description: config.Description,
-		Version:     "1.0.0",
-		URL:         agentURL,
+		ID:                agentID,
+		Name:              config.Name,
+		Description:       config.Description,
+		Version:           "1.0.0",
+		URL:               agentURL,
+		PushNotifications: pushNotifications,
 	}
 
 	// 创建 A2A 服务端
@@ -161,7 +204,7 @@ func main() {
 	// 兼容旧的 /a2a/message 端点（用于 Traefik 路由）
 	mux.Handle("/a2a/message", a2aServer.GetHTTPHandler())
 
-	// Chat API（供前端直接调用或主服务内部调用，支持流式）
+	// Chat API（供前端直接调用或主服务内部调用，支持流式 + 多轮）
 	mux.HandleFunc("/api/chat", func(w http.ResponseWriter, r *http.Request) {
 		log.Info("Received /api/chat request from %s", r.RemoteAddr)
 		
@@ -174,6 +217,10 @@ func main() {
 		var req struct {
 			Message string `json:"message"`
 			Stream  *bool  `json:"stream"` // 默认 true
+			History []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"history"` // 多轮对话历史
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			log.Error("/api/chat: Failed to decode request: %v", err)
@@ -183,11 +230,20 @@ func main() {
 			return
 		}
 
+		// 转换历史消息
+		var llmHistory []llm.Message
+		for _, h := range req.History {
+			llmHistory = append(llmHistory, llm.Message{
+				Role:    h.Role,
+				Content: h.Content,
+			})
+		}
+
 		// 默认流式，只有明确传 stream=false 才走非流式
 		useStream := req.Stream == nil || *req.Stream
-		log.Info("/api/chat: Processing message (len=%d, stream=%v)", len(req.Message), useStream)
+		log.Info("/api/chat: Processing message (len=%d, stream=%v, history=%d)", len(req.Message), useStream, len(llmHistory))
 
-		cfg := handler.BuildChatConfig()
+		cfg := handler.BuildChatConfig(llmHistory)
 
 		if useStream {
 			// SSE 流式响应
@@ -437,31 +493,33 @@ func (r *jsonReaderImpl) Read(p []byte) (n int, err error) {
 
 // AgentMessageHandler 业务消息处理器
 type AgentMessageHandler struct {
-	agentID        string
-	agentName      string
-	llmClient      llm.Client
-	llmConfigInfo  *chat.LLMConfigInfo       // LLM 配置摘要（用于日志打印）
-	config         map[string]interface{}
-	apiBaseURL     string
-	logger         logger.Logger
-	callableAgents []chat.CallableAgent
-	mcpClients     map[string]*mcp.MCPClient // serverURL -> initialized MCP client
-	mcpTools       []chat.MCPToolRef         // 所有可用的 MCP 工具
+	agentID           string
+	agentName         string
+	llmClient         llm.Client
+	llmConfigInfo     *chat.LLMConfigInfo       // LLM 配置摘要（用于日志打印）
+	config            map[string]interface{}
+	apiBaseURL        string
+	logger            logger.Logger
+	callableAgents    []chat.CallableAgent
+	mcpClients        map[string]*mcp.MCPClient // serverURL -> initialized MCP client
+	mcpTools          []chat.MCPToolRef         // 所有可用的 MCP 工具
+	monitoringService *monitoring.Service       // 可选：监控服务（用于持久化调用链）
 }
 
 // NewAgentMessageHandler 创建业务处理器
-func NewAgentMessageHandler(id, name string, llmClient llm.Client, llmConfigInfo *chat.LLMConfigInfo, config map[string]interface{}, apiBaseURL string, log logger.Logger, mcpServers []MCPServerBootstrap) *AgentMessageHandler {
+func NewAgentMessageHandler(id, name string, llmClient llm.Client, llmConfigInfo *chat.LLMConfigInfo, config map[string]interface{}, apiBaseURL string, log logger.Logger, mcpServers []MCPServerBootstrap, monSvc *monitoring.Service) *AgentMessageHandler {
 	h := &AgentMessageHandler{
-		agentID:        id,
-		agentName:      name,
-		llmClient:      llmClient,
-		llmConfigInfo:  llmConfigInfo,
-		config:         config,
-		apiBaseURL:     apiBaseURL,
-		logger:         log,
-		callableAgents: chat.ParseCallableAgentsFromConfig(config),
-		mcpClients:     make(map[string]*mcp.MCPClient),
-		mcpTools:       []chat.MCPToolRef{},
+		agentID:           id,
+		agentName:         name,
+		llmClient:         llmClient,
+		llmConfigInfo:     llmConfigInfo,
+		config:            config,
+		apiBaseURL:        apiBaseURL,
+		logger:            log,
+		callableAgents:    chat.ParseCallableAgentsFromConfig(config),
+		mcpClients:        make(map[string]*mcp.MCPClient),
+		mcpTools:          []chat.MCPToolRef{},
+		monitoringService: monSvc,
 	}
 
 	// 初始化 MCP 工具
@@ -543,7 +601,8 @@ func (h *AgentMessageHandler) callMCPTool(ctx context.Context, serverURL, toolNa
 
 
 // BuildChatConfig 构建统一聊天配置（测试和线上共用）
-func (h *AgentMessageHandler) BuildChatConfig() *chat.ChatConfig {
+// history 为多轮对话历史，可为 nil（单轮对话）
+func (h *AgentMessageHandler) BuildChatConfig(history []llm.Message) *chat.ChatConfig {
 	systemPrompt := ""
 	if sp, ok := h.config["system_prompt"].(string); ok && sp != "" {
 		systemPrompt = sp
@@ -557,13 +616,33 @@ func (h *AgentMessageHandler) BuildChatConfig() *chat.ChatConfig {
 		}
 	}
 
+	// 从 Agent 配置读取 max_iterations（可选）
+	maxIterations := 0
+	if mi, ok := h.config["max_iterations"].(float64); ok && mi > 0 {
+		maxIterations = int(mi)
+	}
+
+	// 从 Agent 配置读取 enable_thinking（可选）
+	// - true: 显式开启深度思考
+	// - false: 显式关闭
+	// - 未设置: nil，由模型默认行为决定
+	var enableThinking *bool
+	if et, ok := h.config["enable_thinking"].(bool); ok {
+		enableThinking = &et
+	}
+
 	cfg := &chat.ChatConfig{
-		LLMClient:      h.llmClient,
-		LLMConfigInfo:  h.llmConfigInfo,
-		SystemPrompt:   systemPrompt,
-		CallableAgents: h.callableAgents,
-		CallAgentFn:    h.callAgent,
-		Logger:         h.logger,
+		LLMClient:         h.llmClient,
+		LLMConfigInfo:     h.llmConfigInfo,
+		SystemPrompt:      systemPrompt,
+		History:           history,
+		CallableAgents:    h.callableAgents,
+		CallAgentFn:       h.callAgent,
+		Logger:            h.logger,
+		MaxIterations:     maxIterations,
+		MonitoringService: h.monitoringService,
+		AgentID:           h.agentID,
+		EnableThinking:    enableThinking,
 	}
 
 	// 注入 MCP 工具（如果有绑定的 MCP Server）
@@ -576,9 +655,9 @@ func (h *AgentMessageHandler) BuildChatConfig() *chat.ChatConfig {
 	return cfg
 }
 
-// HandleMessage 实现 a2a.MessageHandler 接口
-func (h *AgentMessageHandler) HandleMessage(ctx context.Context, userMessage string, contextData map[string]interface{}) (string, error) {
-	h.logger.Info("Processing message: %s", userMessage)
+// HandleMessage 实现 a2a.A2AMessageHandler 接口（支持多轮对话）
+func (h *AgentMessageHandler) HandleMessage(ctx context.Context, userMessage string, history []a2apkg.HistoryMessage) (string, error) {
+	h.logger.Info("Processing message (history=%d): %s", len(history), userMessage)
 
 	if userMessage == "" {
 		return "", fmt.Errorf("empty message")
@@ -588,7 +667,16 @@ func (h *AgentMessageHandler) HandleMessage(ctx context.Context, userMessage str
 		return fmt.Sprintf("Agent %s received: %s (No LLM configured)", h.agentName, userMessage), nil
 	}
 
-	result, err := chat.ExecuteChat(ctx, h.BuildChatConfig(), userMessage)
+	// 将 A2A 历史消息转换为 LLM 消息格式
+	var llmHistory []llm.Message
+	for _, msg := range history {
+		llmHistory = append(llmHistory, llm.Message{
+			Role:    msg.Role,
+			Content: msg.Content,
+		})
+	}
+
+	result, err := chat.ExecuteChat(ctx, h.BuildChatConfig(llmHistory), userMessage)
 	if err != nil {
 		return "", err
 	}

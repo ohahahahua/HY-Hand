@@ -2,6 +2,8 @@ package monitoring
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,16 +16,114 @@ type Service struct {
 	db *gorm.DB
 }
 
+// SessionSummary 会话级任务摘要
+type SessionSummary struct {
+	SessionID  string    `json:"session_id"`
+	TaskCount  int64     `json:"task_count"`
+	StartTime  time.Time `json:"start_time"`
+	LastTime   time.Time `json:"last_time"`
+	LastStatus string    `json:"last_status"`
+}
+
+// SessionGraphNode 会话图节点
+type SessionGraphNode struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Type  string `json:"type"` // "agent" | "mcp"
+}
+
+// SessionGraphEdge 会话图连线
+type SessionGraphEdge struct {
+	Source string `json:"source"`
+	Target string `json:"target"`
+	Type   string `json:"type"`  // "a2a" | "mcp"
+	Count  int    `json:"count"` // 出现次数
+}
+
+// SessionGraph 会话调用关系图
+type SessionGraph struct {
+	SessionID string                 `json:"session_id"`
+	Tasks     []models.TaskExecution `json:"tasks"`
+	Nodes     []SessionGraphNode     `json:"nodes"`
+	Edges     []SessionGraphEdge     `json:"edges"`
+}
+
 // NewService 创建监控服务
 func NewService(db *gorm.DB) *Service {
 	return &Service{db: db}
 }
 
+// CreateSession 创建空会话，返回由后端生成的 SessionID
+// [做什么] 主动创建一个会话实体，供前端在对话开始前获取 SessionID
+// [关键逻辑] agentID 标识发起对话的 Agent；metadata 可传入第三方接口信息等扩展数据（可选）
+// [陷阱提示] metadata 为可选参数，传 nil 不会报错
+func (s *Service) CreateSession(agentID string, metadata map[string]interface{}) (*models.Session, error) {
+	session := &models.Session{
+		ID:       uuid.New().String(),
+		AgentID:  agentID,
+		Status:   "active",
+		Metadata: metadata,
+	}
+
+	if err := s.db.Create(session).Error; err != nil {
+		return nil, fmt.Errorf("failed to create session: %w", err)
+	}
+
+	return session, nil
+}
+
+// GetSession 获取会话详情
+func (s *Service) GetSession(sessionID string) (*models.Session, error) {
+	var session models.Session
+	if err := s.db.First(&session, "id = ?", sessionID).Error; err != nil {
+		return nil, err
+	}
+	return &session, nil
+}
+
+// UpdateSessionMetadata 更新会话的 Metadata
+func (s *Service) UpdateSessionMetadata(sessionID string, metadata map[string]interface{}) error {
+	return s.db.Model(&models.Session{}).
+		Where("id = ?", sessionID).
+		Update("metadata", models.JSONB(metadata)).Error
+}
+
+// SaveSessionMessages 保存会话的对话消息（整体覆盖写入）
+// [做什么] 将前端的 ChatMessage[] 完整存入 sessions.messages 字段，用于后续还原会话
+// [关键逻辑] messages 为 json.RawMessage，直接透传前端 JSON，后端不解析具体结构
+// [陷阱提示] 调用方需确保传入的是合法 JSON 数组
+func (s *Service) SaveSessionMessages(sessionID string, messages json.RawMessage) error {
+	return s.db.Model(&models.Session{}).
+		Where("id = ?", sessionID).
+		Update("messages", models.JSONRaw(messages)).Error
+}
+
+// GetSessionMessages 获取会话的对话消息
+func (s *Service) GetSessionMessages(sessionID string) (json.RawMessage, error) {
+	var session models.Session
+	if err := s.db.Select("messages").First(&session, "id = ?", sessionID).Error; err != nil {
+		return nil, err
+	}
+	return json.RawMessage(session.Messages), nil
+}
+
+// CloseSession 关闭会话
+func (s *Service) CloseSession(sessionID string) error {
+	now := time.Now()
+	return s.db.Model(&models.Session{}).
+		Where("id = ?", sessionID).
+		Updates(map[string]interface{}{
+			"status":    "closed",
+			"closed_at": now,
+		}).Error
+}
+
 // StartTask 开始任务
-func (s *Service) StartTask(userInput string) (*models.TaskExecution, error) {
+func (s *Service) StartTask(userInput, sessionID string) (*models.TaskExecution, error) {
 	task := &models.TaskExecution{
 		ID:         uuid.New().String(),
 		TaskID:     uuid.New().String(),
+		SessionID:  sessionID,
 		UserInput:  userInput,
 		Status:     "running",
 		StartTime:  time.Now(),
@@ -65,7 +165,7 @@ func (s *Service) EndTask(taskID string, status string, result map[string]interf
 // StartAgentCall 开始 Agent 调用
 func (s *Service) StartAgentCall(ctx context.Context, taskID, agentID, agentName string, input map[string]interface{}) (*models.AgentCall, error) {
 	traceCtx := GetTraceContext(ctx)
-	
+
 	call := &models.AgentCall{
 		ID:           uuid.New().String(),
 		TaskID:       taskID,
@@ -117,7 +217,7 @@ func (s *Service) EndAgentCall(spanID string, status string, output map[string]i
 // StartLLMCall 开始 LLM 调用
 func (s *Service) StartLLMCall(ctx context.Context, taskID, agentID, provider, model string, messages []models.Message) (*models.LLMCall, error) {
 	traceCtx := GetTraceContext(ctx)
-	
+
 	call := &models.LLMCall{
 		ID:            uuid.New().String(),
 		TaskID:        taskID,
@@ -141,12 +241,20 @@ func (s *Service) EndLLMCall(id string, outputMessage *models.Message, thinking 
 	now := time.Now()
 	updates := map[string]interface{}{
 		"end_time":          now,
-		"output_message":    outputMessage,
 		"thinking_process":  thinking,
 		"prompt_tokens":     tokenUsage.PromptTokens,
 		"completion_tokens": tokenUsage.CompletionTokens,
 		"total_tokens":      tokenUsage.TotalTokens,
 		"cost":              cost,
+	}
+	if outputMessage != nil {
+		b, marshalErr := json.Marshal(outputMessage)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		updates["output_message"] = gorm.Expr("?::jsonb", string(b))
+	} else {
+		updates["output_message"] = nil
 	}
 
 	if err != nil {
@@ -165,6 +273,86 @@ func (s *Service) EndLLMCall(id string, outputMessage *models.Message, thinking 
 		Updates(updates).Error
 }
 
+// StartToolCall 开始工具调用（MCP / A2A）
+func (s *Service) StartToolCall(ctx context.Context, taskID, toolType, toolName, serverURL, agentID string, input map[string]interface{}) (*models.ToolCall, error) {
+	traceCtx := GetTraceContext(ctx)
+
+	call := &models.ToolCall{
+		ID:           uuid.New().String(),
+		TaskID:       taskID,
+		SpanID:       traceCtx.SpanID,
+		ParentSpanID: traceCtx.ParentSpanID,
+		ToolType:     toolType,
+		ToolName:     toolName,
+		ServerURL:    serverURL,
+		AgentID:      agentID,
+		Input:        input,
+		Status:       "running",
+		StartTime:    time.Now(),
+	}
+
+	if err := s.db.Create(call).Error; err != nil {
+		return nil, err
+	}
+
+	return call, nil
+}
+
+// EndToolCall 结束工具调用
+func (s *Service) EndToolCall(id string, status string, output string, err error) error {
+	now := time.Now()
+	updates := map[string]interface{}{
+		"status":   status,
+		"end_time": now,
+		"output":   output,
+	}
+
+	if err != nil {
+		updates["error"] = err.Error()
+	}
+
+	// 计算执行时长
+	var call models.ToolCall
+	if dbErr := s.db.First(&call, "id = ?", id).Error; dbErr != nil {
+		return dbErr
+	}
+	updates["duration"] = now.Sub(call.StartTime).Milliseconds()
+
+	return s.db.Model(&models.ToolCall{}).
+		Where("id = ?", id).
+		Updates(updates).Error
+}
+
+// GetToolCalls 获取任务的所有工具调用
+func (s *Service) GetToolCalls(taskID string) ([]models.ToolCall, error) {
+	var calls []models.ToolCall
+	if err := s.db.Where("task_id = ?", taskID).Order("start_time ASC").Find(&calls).Error; err != nil {
+		return nil, err
+	}
+	return calls, nil
+}
+
+// QueryToolCalls 查询工具调用（支持多种过滤条件）
+func (s *Service) QueryToolCalls(taskID, toolType string, limit int) ([]models.ToolCall, error) {
+	var calls []models.ToolCall
+	query := s.db.Model(&models.ToolCall{})
+
+	if taskID != "" {
+		query = query.Where("task_id = ?", taskID)
+	}
+	if toolType != "" {
+		query = query.Where("tool_type = ?", toolType)
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+
+	if err := query.Order("start_time DESC").Limit(limit).Find(&calls).Error; err != nil {
+		return nil, err
+	}
+	return calls, nil
+}
+
 // GetTaskExecution 获取任务执行记录
 func (s *Service) GetTaskExecution(taskID string) (*models.TaskExecution, error) {
 	var task models.TaskExecution
@@ -175,19 +363,196 @@ func (s *Service) GetTaskExecution(taskID string) (*models.TaskExecution, error)
 }
 
 // ListTaskExecutions 列出任务执行记录
-func (s *Service) ListTaskExecutions(limit, offset int) ([]models.TaskExecution, int64, error) {
+func (s *Service) ListTaskExecutions(limit, offset int, status, sessionID string) ([]models.TaskExecution, int64, error) {
 	var tasks []models.TaskExecution
 	var total int64
+	query := s.db.Model(&models.TaskExecution{})
 
-	if err := s.db.Model(&models.TaskExecution{}).Count(&total).Error; err != nil {
+	if status != "" {
+		query = query.Where("status = ?", status)
+	}
+	if sessionID != "" {
+		query = query.Where("session_id = ?", sessionID)
+	}
+
+	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	if err := s.db.Order("start_time DESC").Limit(limit).Offset(offset).Find(&tasks).Error; err != nil {
+	if err := query.Order("start_time DESC").Limit(limit).Offset(offset).Find(&tasks).Error; err != nil {
 		return nil, 0, err
 	}
 
 	return tasks, total, nil
+}
+
+// ListSessions 列出会话摘要
+func (s *Service) ListSessions(limit, offset int) ([]SessionSummary, int64, error) {
+	var sessions []SessionSummary
+	var total int64
+
+	base := s.db.Model(&models.TaskExecution{}).Where("session_id <> ''")
+	if err := base.Distinct("session_id").Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	rows, err := s.db.Raw(`
+		SELECT te.session_id,
+			   COUNT(*) AS task_count,
+			   MIN(te.start_time) AS start_time,
+			   MAX(te.start_time) AS last_time,
+			   COALESCE((
+			       SELECT te2.status
+			       FROM task_executions te2
+			       WHERE te2.session_id = te.session_id
+			       ORDER BY te2.start_time DESC
+			       LIMIT 1
+			   ), '') AS last_status
+		FROM task_executions te
+		WHERE te.session_id <> ''
+		GROUP BY te.session_id
+		ORDER BY last_time DESC
+		LIMIT ? OFFSET ?`, limit, offset).Rows()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var item SessionSummary
+		if err := rows.Scan(&item.SessionID, &item.TaskCount, &item.StartTime, &item.LastTime, &item.LastStatus); err != nil {
+			return nil, 0, err
+		}
+		sessions = append(sessions, item)
+	}
+
+	return sessions, total, nil
+}
+
+// GetSessionGraph 获取会话调用关系图
+func (s *Service) GetSessionGraph(sessionID string) (*SessionGraph, error) {
+	if sessionID == "" {
+		return nil, fmt.Errorf("session_id is required")
+	}
+
+	var tasks []models.TaskExecution
+	if err := s.db.Where("session_id = ?", sessionID).Order("start_time ASC").Find(&tasks).Error; err != nil {
+		return nil, err
+	}
+	if len(tasks) == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+
+	taskIDs := make([]string, 0, len(tasks))
+	for _, t := range tasks {
+		taskIDs = append(taskIDs, t.TaskID)
+	}
+
+	var agentCalls []models.AgentCall
+	if err := s.db.Where("task_id IN ?", taskIDs).Find(&agentCalls).Error; err != nil {
+		return nil, err
+	}
+	agentBySpan := make(map[string]models.AgentCall, len(agentCalls))
+	agentNameByID := make(map[string]string, len(agentCalls))
+	for _, a := range agentCalls {
+		agentBySpan[a.SpanID] = a
+		if _, ok := agentNameByID[a.AgentID]; !ok && a.AgentName != "" {
+			agentNameByID[a.AgentID] = a.AgentName
+		}
+	}
+
+	var toolCalls []models.ToolCall
+	if err := s.db.Where("task_id IN ?", taskIDs).Find(&toolCalls).Error; err != nil {
+		return nil, err
+	}
+
+	nodes := make(map[string]SessionGraphNode)
+	edges := make(map[string]*SessionGraphEdge)
+	addNode := func(id, label, typ string) {
+		if id == "" {
+			return
+		}
+		if _, ok := nodes[id]; ok {
+			return
+		}
+		nodes[id] = SessionGraphNode{ID: id, Label: label, Type: typ}
+	}
+	addEdge := func(source, target, typ string) {
+		if source == "" || target == "" || source == target {
+			return
+		}
+		key := source + "->" + target + ":" + typ
+		if e, ok := edges[key]; ok {
+			e.Count++
+			return
+		}
+		edges[key] = &SessionGraphEdge{
+			Source: source,
+			Target: target,
+			Type:   typ,
+			Count:  1,
+		}
+	}
+
+	for _, a := range agentCalls {
+		label := a.AgentName
+		if label == "" {
+			label = a.AgentID
+		}
+		addNode("agent:"+a.AgentID, label, "agent")
+	}
+
+	for _, tc := range toolCalls {
+		parentAgent, ok := agentBySpan[derefString(tc.ParentSpanID)]
+		if !ok {
+			continue
+		}
+		source := "agent:" + parentAgent.AgentID
+		if tc.ToolType == "a2a" && tc.AgentID != "" {
+			targetLabel := agentNameByID[tc.AgentID]
+			if targetLabel == "" {
+				targetLabel = tc.AgentID
+			}
+			target := "agent:" + tc.AgentID
+			addNode(target, targetLabel, "agent")
+			addEdge(source, target, "a2a")
+			continue
+		}
+		if tc.ToolType == "mcp" {
+			mcpKey := tc.ServerURL
+			if mcpKey == "" {
+				mcpKey = tc.ToolName
+			}
+			target := "mcp:" + mcpKey
+			label := tc.ToolName
+			if label == "" {
+				label = mcpKey
+			}
+			addNode(target, label, "mcp")
+			addEdge(source, target, "mcp")
+		}
+	}
+
+	graph := &SessionGraph{
+		SessionID: sessionID,
+		Tasks:     tasks,
+		Nodes:     make([]SessionGraphNode, 0, len(nodes)),
+		Edges:     make([]SessionGraphEdge, 0, len(edges)),
+	}
+	for _, n := range nodes {
+		graph.Nodes = append(graph.Nodes, n)
+	}
+	for _, e := range edges {
+		graph.Edges = append(graph.Edges, *e)
+	}
+	return graph, nil
+}
+
+func derefString(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }
 
 // GetAgentCalls 获取任务的所有 Agent 调用

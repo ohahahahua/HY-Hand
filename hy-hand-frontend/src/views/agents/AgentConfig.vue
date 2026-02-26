@@ -103,6 +103,60 @@
                     当前选择的 LLM 已被禁用，无法上线
                   </div>
                 </el-form-item>
+
+                <!-- 深度思考开关（仅当模型支持时显示） -->
+                <el-form-item 
+                  v-if="thinkingCapability.mode !== ThinkingMode.NotSupported"
+                  class="thinking-toggle-item"
+                >
+                  <template #label>
+                    <div class="thinking-label">
+                      <span>深度思考</span>
+                      <el-tag 
+                        :type="thinkingCapability.mode === ThinkingMode.Always ? 'warning' : 'success'" 
+                        size="small"
+                        style="margin-left: 8px;"
+                      >
+                        {{ thinkingCapability.label }}
+                      </el-tag>
+                    </div>
+                  </template>
+                  <div class="thinking-control">
+                    <el-switch
+                      v-model="thinkingEnabled"
+                      :disabled="thinkingCapability.mode === ThinkingMode.Always"
+                      active-text="开启"
+                      inactive-text="关闭"
+                    />
+                    <div class="form-tip" style="margin-top: 4px;">
+                      <template v-if="thinkingCapability.mode === ThinkingMode.Always">
+                        该模型始终开启深度思考，不可关闭
+                      </template>
+                      <template v-else>
+                        开启后模型会在回复前进行深度推理，适合复杂逻辑/数学/代码任务；关闭可加快响应速度
+                      </template>
+                    </div>
+                  </div>
+                </el-form-item>
+
+                <!-- Push Notification 开关 -->
+                <el-form-item class="thinking-toggle-item">
+                  <template #label>
+                    <div class="thinking-label">
+                      <span>Push Notification</span>
+                    </div>
+                  </template>
+                  <div class="thinking-control">
+                    <el-switch
+                      v-model="config.push_notifications"
+                      active-text="开启"
+                      inactive-text="关闭"
+                    />
+                    <div class="form-tip" style="margin-top: 4px;">
+                      开启后 Agent 支持 A2A Push Notification 模式，任务状态变更时主动推送到客户端回调 URL
+                    </div>
+                  </div>
+                </el-form-item>
               </el-form>
             </div>
 
@@ -285,61 +339,86 @@
                   <el-icon v-else><Monitor /></el-icon>
                 </div>
                 <div class="message-content">
-                  <!-- 主要内容（含流式 token 追加） -->
-                  <div class="message-text" v-if="msg.content">
-                    <MarkdownRenderer :content="msg.content" />
-                    <span v-if="msg.streaming" class="cursor-blink">|</span>
-                  </div>
-                  <!-- 流式中且还没有 content 时显示等待动画 -->
-                  <div v-if="msg.streaming && !msg.content && (!msg.steps || msg.steps.length === 0)" class="typing-indicator">
-                    <span></span><span></span><span></span>
-                  </div>
-                  <!-- 思考链 steps（折叠在一起） -->
-                  <details v-if="msg.steps && msg.steps.length > 0" class="message-steps-details" :open="false">
-                    <summary class="steps-summary">
-                      <span class="steps-icon">📋</span>
-                      <span class="steps-label">查看详细过程</span>
-                      <span class="steps-count">({{ msg.steps.length }} 步)</span>
-                    </summary>
-                    <div class="message-steps">
-                      <div
-                        v-for="(step, si) in buildDisplaySteps(msg.steps)"
-                        :key="si"
-                        class="step-item"
-                        :class="'step-' + step.type"
-                      >
-                        <template v-if="step.type === 'thinking'">
-                          <div class="step-header">
-                            <span class="step-icon">💭</span>
-                            <span class="step-label">思考过程</span>
-                          </div>
-                          <div class="step-content">
-                            <MarkdownRenderer :content="step.content || ''" />
-                          </div>
-                        </template>
-                        <template v-else-if="step.type === 'tool'">
-                          <div class="step-header">
-                            <span class="step-icon">🔌</span>
-                            <span class="step-label">调用 Agent：</span>
-                            <span class="step-text">{{ getToolAgentLabel(step) }}</span>
-                          </div>
-                          <div class="step-content">
-                            <div v-if="step.result?.content" class="step-subsection">
-                              <div class="step-subtitle">返回结果</div>
-                              <MarkdownRenderer :content="step.result?.content || ''" />
-                            </div>
-                            <div v-if="step.error?.error" class="step-subsection">
-                              <div class="step-subtitle">调用失败</div>
-                              <div class="step-text step-error">{{ step.error?.error }}</div>
-                            </div>
-                          </div>
-                        </template>
-                        <template v-else-if="step.type === 'conclusion'">
-                          <!-- conclusion 不单独展示，内容已经在 message-text 中 -->
-                        </template>
-                      </div>
+                  <!-- 用户消息：直接展示文本 -->
+                  <template v-if="msg.role === 'user'">
+                    <div class="message-text">
+                      <MarkdownRenderer :content="msg.content" />
                     </div>
-                  </details>
+                  </template>
+
+                  <!-- Assistant 消息：按 blocks 有序渲染（对标 Claude/DeepSeek） -->
+                  <template v-else>
+                    <!-- 等待态：流式刚开始，还没有任何 block -->
+                    <div v-if="msg.streaming && (!msg.blocks || msg.blocks.length === 0)" class="typing-indicator">
+                      <span></span><span></span><span></span>
+                    </div>
+
+                    <!-- 按时间顺序渲染每个 block -->
+                    <template v-for="(block, bi) in msg.blocks" :key="bi">
+                      <!-- ===== 思考块（Claude/DeepSeek 风格） ===== -->
+                      <div v-if="block.type === 'thinking'" class="thinking-block" :class="{ 'is-streaming': (block as ThinkingBlock).streaming }">
+                        <div class="thinking-header" @click="(block as ThinkingBlock).expanded = !(block as ThinkingBlock).expanded">
+                          <div class="thinking-indicator">
+                            <span v-if="(block as ThinkingBlock).streaming" class="thinking-spinner"></span>
+                            <svg v-else class="thinking-done-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1a7 7 0 110 14A7 7 0 018 1zm3.3 5.3a.75.75 0 00-1.1-1.06L7 8.44 5.8 7.24a.75.75 0 10-1.1 1.06l1.75 1.75a.75.75 0 001.1 0l3.75-3.75z"/></svg>
+                          </div>
+                          <span class="thinking-label">
+                            <template v-if="(block as ThinkingBlock).streaming">思考中{{ getThinkingElapsed(block as ThinkingBlock) }}</template>
+                            <template v-else>已深度思考{{ getThinkingDuration(block as ThinkingBlock) }}</template>
+                          </span>
+                          <span class="thinking-toggle">
+                            <svg v-if="(block as ThinkingBlock).expanded || (block as ThinkingBlock).streaming" viewBox="0 0 12 12" fill="currentColor"><path d="M2 4l4 4 4-4"/></svg>
+                            <svg v-else viewBox="0 0 12 12" fill="currentColor"><path d="M4 2l4 4-4 4"/></svg>
+                          </span>
+                        </div>
+                        <transition name="thinking-expand">
+                          <div class="thinking-content" v-show="(block as ThinkingBlock).expanded || (block as ThinkingBlock).streaming">
+                            <MarkdownRenderer :content="(block as ThinkingBlock).content" />
+                            <span v-if="(block as ThinkingBlock).streaming" class="cursor-blink">|</span>
+                          </div>
+                        </transition>
+                      </div>
+
+                      <!-- ===== 工具调用块（ChatGPT 风格内联卡片） ===== -->
+                      <div v-else-if="block.type === 'tool'" class="tool-block" :class="'tool-status-' + (block as ToolBlock).status">
+                        <div class="tool-header" @click="(block as ToolBlock).expanded = !(block as ToolBlock).expanded">
+                          <span class="tool-indicator">
+                            <span v-if="(block as ToolBlock).status === 'calling'" class="tool-spinner"></span>
+                            <svg v-else-if="(block as ToolBlock).status === 'done'" class="tool-done-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1a7 7 0 110 14A7 7 0 018 1zm3.3 5.3a.75.75 0 00-1.1-1.06L7 8.44 5.8 7.24a.75.75 0 10-1.1 1.06l1.75 1.75a.75.75 0 001.1 0l3.75-3.75z"/></svg>
+                            <svg v-else class="tool-error-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1a7 7 0 110 14A7 7 0 018 1zm-.75 4v3.5a.75.75 0 101.5 0V5a.75.75 0 10-1.5 0zm.75 6.5a1 1 0 100-2 1 1 0 000 2z"/></svg>
+                          </span>
+                          <span class="tool-name">
+                            <template v-if="(block as ToolBlock).status === 'calling'">正在调用</template>
+                            <template v-else-if="(block as ToolBlock).status === 'done'">已调用</template>
+                            <template v-else>调用失败</template>
+                            {{ resolveToolBlockName(block as ToolBlock) }}
+                          </span>
+                          <span v-if="(block as ToolBlock).durationMs" class="tool-duration">{{ formatDuration((block as ToolBlock).durationMs) }}</span>
+                          <span class="tool-toggle">
+                            <svg v-if="(block as ToolBlock).expanded" viewBox="0 0 12 12" fill="currentColor"><path d="M2 4l4 4 4-4"/></svg>
+                            <svg v-else viewBox="0 0 12 12" fill="currentColor"><path d="M4 2l4 4-4 4"/></svg>
+                          </span>
+                        </div>
+                        <transition name="tool-expand">
+                          <div class="tool-detail" v-show="(block as ToolBlock).expanded">
+                            <div v-if="(block as ToolBlock).result" class="tool-result-content">
+                              <MarkdownRenderer :content="(block as ToolBlock).result || ''" />
+                            </div>
+                            <div v-if="(block as ToolBlock).error" class="tool-error-content">
+                              {{ (block as ToolBlock).error }}
+                            </div>
+                          </div>
+                        </transition>
+                      </div>
+
+                      <!-- ===== 内容块（流式打字机渲染） ===== -->
+                      <div v-else-if="block.type === 'content'" class="content-block">
+                        <MarkdownRenderer :content="(block as ContentBlock).content" />
+                        <span v-if="(block as ContentBlock).streaming" class="cursor-blink">|</span>
+                      </div>
+                    </template>
+                  </template>
+
                   <div class="message-time" v-if="msg.time">{{ msg.time }}</div>
                 </div>
               </div>
@@ -687,9 +766,11 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { agentApi } from '@/api/agent'
 import { llmApi } from '@/api/llm'
+import { monitoringApi } from '@/api/monitoring'
 import { http } from '@/api/request'
 import type { Agent, LLMConfig } from '@/types'
 import MarkdownRenderer from '@/components/MarkdownRenderer.vue'
+import { detectThinking, ThinkingMode } from '@/utils/thinking'
 
 interface MCPServer {
   id: string
@@ -708,31 +789,50 @@ interface CallableAgentConfig {
   description: string
 }
 
-interface ChatStep {
-  type: 'thinking' | 'token' | 'tool_call' | 'tool_result' | 'tool_error' | 'conclusion'
-  content?: string
-  agent_id?: string
-  tool_name?: string
-  arguments?: string
-  error?: string
+// ===== 消息块（Block）模型：按时间顺序排列，对标 Claude/DeepSeek 渲染模式 =====
+
+interface ThinkingBlock {
+  type: 'thinking'
+  content: string
+  streaming: boolean
+  expanded: boolean
+  startTime: number
+  endTime?: number
 }
 
-interface ToolGroupStep {
+interface ToolBlock {
   type: 'tool'
-  call?: ChatStep
-  result?: ChatStep
-  error?: ChatStep
+  toolName: string
+  toolId?: string
+  arguments?: string
+  agentId?: string
+  status: 'calling' | 'done' | 'error'
+  result?: string
+  error?: string
+  expanded: boolean
+  traceId?: string
+  spanId?: string
+  parentSpanId?: string
+  durationMs?: number
 }
 
-type DisplayStep = ChatStep | ToolGroupStep
+interface ContentBlock {
+  type: 'content'
+  content: string
+  streaming: boolean
+}
+
+type MessageBlock = ThinkingBlock | ToolBlock | ContentBlock
 
 interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
+  blocks?: MessageBlock[]     // assistant 消息的有序渲染块
+  streaming?: boolean         // 是否正在流式接收
   time?: string
-  steps?: ChatStep[]        // 思考链 / 任务链
-  streaming?: boolean       // 是否正在流式接收
 }
+
+// ===== Block 辅助函数 =====
 
 const resolveAgentName = (agentId?: string) => {
   if (!agentId) return ''
@@ -743,48 +843,69 @@ const resolveAgentName = (agentId?: string) => {
   return agentId
 }
 
-const getToolAgentLabel = (step: ToolGroupStep) => {
-  // 优先用 tool_name，如果没有再用 agent_id 解析名字
-  if (step.call?.tool_name) {
-    return step.call.tool_name
-  }
-  if (step.call?.agent_id) {
-    return resolveAgentName(step.call.agent_id) || step.call.agent_id
-  }
-  return '未知 Agent'
+/** 格式化工具调用耗时 */
+const formatDuration = (ms?: number): string => {
+  if (!ms) return ''
+  if (ms < 1000) return `${ms}ms`
+  return `${(ms / 1000).toFixed(1)}s`
 }
 
-const buildDisplaySteps = (steps?: ChatStep[]): DisplayStep[] => {
-  if (!steps || steps.length === 0) return []
-  const grouped: DisplayStep[] = []
-  let currentTool: ToolGroupStep | null = null
+/** 获取思考过程的耗时显示（秒） */
+const getThinkingDuration = (block: ThinkingBlock): string => {
+  if (!block.endTime) return ''
+  const seconds = Math.round((block.endTime - block.startTime) / 1000)
+  return seconds > 0 ? ` (${seconds}秒)` : ''
+}
 
-  steps.forEach((step) => {
-    if (step.type === 'tool_call') {
-      currentTool = { type: 'tool', call: step }
-      grouped.push(currentTool)
-      return
-    }
+/** 解析工具块显示名称 */
+const resolveToolBlockName = (block: ToolBlock): string => {
+  if (block.toolName) return block.toolName
+  if (block.agentId) return resolveAgentName(block.agentId) || block.agentId
+  return '未知工具'
+}
 
-    if (step.type === 'tool_result' || step.type === 'tool_error') {
-      if (currentTool && !currentTool.result && !currentTool.error) {
-        if (step.type === 'tool_result') currentTool.result = step
-        if (step.type === 'tool_error') currentTool.error = step
-      } else {
-        grouped.push({
-          type: 'tool',
-          result: step.type === 'tool_result' ? step : undefined,
-          error: step.type === 'tool_error' ? step : undefined,
-        })
-      }
-      return
-    }
+/** 结束当前正在流式的思考块 */
+const endStreamingThinkingBlock = (blocks: MessageBlock[]) => {
+  const lastBlock = blocks[blocks.length - 1]
+  if (lastBlock && lastBlock.type === 'thinking' && (lastBlock as ThinkingBlock).streaming) {
+    ;(lastBlock as ThinkingBlock).streaming = false
+    ;(lastBlock as ThinkingBlock).expanded = false // 自动折叠
+    ;(lastBlock as ThinkingBlock).endTime = Date.now()
+  }
+}
 
-    currentTool = null
-    grouped.push(step)
-  })
+/** 结束当前正在流式的内容块 */
+const endStreamingContentBlock = (blocks: MessageBlock[]) => {
+  const lastBlock = blocks[blocks.length - 1]
+  if (lastBlock && lastBlock.type === 'content' && (lastBlock as ContentBlock).streaming) {
+    ;(lastBlock as ContentBlock).streaming = false
+  }
+}
 
-  return grouped
+// 思考计时器（用于实时显示思考秒数）
+const thinkingTimerNow = ref(Date.now())
+let thinkingTimerInterval: ReturnType<typeof setInterval> | null = null
+
+const startThinkingTimer = () => {
+  if (!thinkingTimerInterval) {
+    thinkingTimerInterval = setInterval(() => {
+      thinkingTimerNow.value = Date.now()
+    }, 500)
+  }
+}
+
+const stopThinkingTimer = () => {
+  if (thinkingTimerInterval) {
+    clearInterval(thinkingTimerInterval)
+    thinkingTimerInterval = null
+  }
+}
+
+/** 获取思考中的实时秒数显示 */
+const getThinkingElapsed = (block: ThinkingBlock): string => {
+  if (!block.streaming) return getThinkingDuration(block)
+  const seconds = Math.round((thinkingTimerNow.value - block.startTime) / 1000)
+  return seconds > 0 ? ` ${seconds}秒` : ''
 }
 
 const route = useRoute()
@@ -846,12 +967,41 @@ const resettingConfig = ref(false) // 正在恢复默认配置
 // 配置
 const config = reactive({
   llm_config_id: '',
-  system_prompt: ''
+  system_prompt: '',
+  enable_thinking: null as boolean | null,  // null=模型默认, true=开启, false=关闭
+  push_notifications: false,                // 是否启用 A2A Push Notification
 })
 
 // 获取当前选中的 LLM 配置
 const selectedLLMConfig = computed(() => {
   return llmConfigs.value.find(c => c.id === config.llm_config_id)
+})
+
+// 检测当前选中模型的深度思考能力
+const thinkingCapability = computed(() => {
+  const llm = selectedLLMConfig.value
+  if (!llm) return { mode: ThinkingMode.NotSupported, label: '不支持' }
+  return detectThinking(llm.provider, llm.model)
+})
+
+// 深度思考开关的显示值（双向绑定用）
+// - Always 模式：始终 true，不可修改
+// - Hybrid 模式：由 config.enable_thinking 控制，默认 true
+// - NotSupported：不显示开关
+const thinkingEnabled = computed({
+  get() {
+    if (thinkingCapability.value.mode === ThinkingMode.Always) return true
+    if (thinkingCapability.value.mode === ThinkingMode.Hybrid) {
+      return config.enable_thinking !== false // null 或 true 都视为开启
+    }
+    return false
+  },
+  set(val: boolean) {
+    if (thinkingCapability.value.mode === ThinkingMode.Hybrid) {
+      config.enable_thinking = val
+    }
+    // Always 模式忽略设置
+  }
 })
 
 // 是否可以上线
@@ -874,6 +1024,68 @@ const messages = ref<ChatMessage[]>([])
 const inputMessage = ref('')
 const chatLoading = ref(false)
 const chatScrollRef = ref()
+const chatSessionId = ref('')
+
+// 通过后端 API 创建会话，获取 SessionID
+const ensureSession = async () => {
+  if (chatSessionId.value) return
+  try {
+    const session = await monitoringApi.createSession({ agent_id: route.params.id as string })
+    chatSessionId.value = session.id
+  } catch (e) {
+    console.error('Failed to create session:', e)
+    // 降级：本地生成（避免阻塞对话）
+    chatSessionId.value = crypto?.randomUUID?.() || `session-${Date.now()}-${Math.random().toString(16).slice(2)}`
+  }
+}
+
+// 保存当前对话消息到后端（静默执行，不阻塞 UI）
+const saveMessages = () => {
+  if (!chatSessionId.value || messages.value.length === 0) return
+  // 清理临时 UI 状态后保存
+  const cleanMessages = messages.value.map(msg => ({
+    role: msg.role,
+    content: msg.content,
+    blocks: msg.blocks?.map(b => {
+      if (b.type === 'thinking') return { ...b, streaming: false }
+      if (b.type === 'content') return { ...b, streaming: false }
+      return b
+    }),
+    time: msg.time,
+  }))
+  monitoringApi.saveSessionMessages(chatSessionId.value, cleanMessages).catch(e => {
+    console.error('Failed to save session messages:', e)
+  })
+}
+
+// 还原会话：从后端加载消息并恢复到对话窗口
+const restoreSession = async (sessionId: string) => {
+  try {
+    const savedMessages = await monitoringApi.getSessionMessages(sessionId)
+    if (!savedMessages || !Array.isArray(savedMessages) || savedMessages.length === 0) {
+      ElMessage.info('该会话无消息记录')
+      return
+    }
+    // 恢复 SessionID 和消息
+    chatSessionId.value = sessionId
+    messages.value = savedMessages.map((msg: any) => ({
+      role: msg.role,
+      content: msg.content,
+      blocks: msg.blocks?.map((b: any) => ({
+        ...b,
+        streaming: false,
+        expanded: b.type === 'thinking' ? false : (b.expanded ?? false),
+      })),
+      streaming: false,
+      time: msg.time,
+    }))
+    nextTick(() => scrollToBottom())
+    ElMessage.success('会话已还原')
+  } catch (e) {
+    console.error('Failed to restore session:', e)
+    ElMessage.error('还原会话失败')
+  }
+}
 
 // 加载数据
 // 轮询定时器
@@ -939,6 +1151,8 @@ const loadData = async () => {
     if (agentData.config) {
       config.llm_config_id = agentData.config.llm_config_id || ''
       config.system_prompt = agentData.config.system_prompt || ''
+      config.enable_thinking = agentData.config.enable_thinking ?? null
+      config.push_notifications = agentData.config.push_notifications === true
       capabilities.value = agentData.config.capabilities || []
       callableAgents.value = agentData.config.callable_agents || []
     }
@@ -1000,15 +1214,21 @@ const handleSave = async () => {
   saving.value = true
   try {
     // 1. 保存 Agent 基本配置（不含 MCP 绑定，绑定走独立 API）
+    // 构建配置对象，仅当模型支持思考时才保存 enable_thinking
+    const saveConfig: Record<string, any> = {
+      llm_config_id: config.llm_config_id,
+      system_prompt: config.system_prompt,
+      capabilities: capabilities.value,
+      callable_agents: callableAgents.value,
+    }
+    if (thinkingCapability.value.mode !== ThinkingMode.NotSupported) {
+      saveConfig.enable_thinking = config.enable_thinking
+    }
+    saveConfig.push_notifications = config.push_notifications
     await agentApi.update(agentId, {
       name: agent.value?.name,
       description: agent.value?.description,
-      config: {
-        llm_config_id: config.llm_config_id,
-        system_prompt: config.system_prompt,
-        capabilities: capabilities.value,
-        callable_agents: callableAgents.value
-      }
+      config: saveConfig,
     })
 
     // 2. 同步 MCP 绑定关系
@@ -1370,6 +1590,9 @@ const sendMessage = async () => {
     return
   }
 
+  // 确保会话已创建（首次发消息时调用后端接口）
+  await ensureSession()
+
   // 添加用户消息
   messages.value.push({
     role: 'user',
@@ -1385,61 +1608,164 @@ const sendMessage = async () => {
   const assistantMsg: ChatMessage = {
     role: 'assistant',
     content: '',
-    steps: [],
+    blocks: [],
     streaming: true,
     time: new Date().toLocaleTimeString()
   }
   messages.value.push(assistantMsg)
   chatLoading.value = true
 
+  // 构建多轮对话历史：取 messages 中除了最新的 user 和 assistant（还在 streaming 的）之外的所有已完成消息
+  const history: Array<{ role: string; content: string }> = []
+  for (const msg of messages.value) {
+    // 跳过正在流式输出的 assistant 消息（最后一条）
+    if (msg.streaming) continue
+    // 只保留有内容的 user/assistant 消息
+    if ((msg.role === 'user' || msg.role === 'assistant') && msg.content) {
+      history.push({ role: msg.role, content: msg.content })
+    }
+  }
+  // 最后一条 user 消息（刚加入的）不放 history，因为它是当前 message
+  if (history.length > 0 && history[history.length - 1].role === 'user') {
+    history.pop()
+  }
+
+  // 构造测试参数，包含深度思考开关
+  const testPayload: Parameters<typeof agentApi.testStream>[1] = {
+    message: content,
+    llm_config_id: config.llm_config_id,
+    session_id: chatSessionId.value,
+    system_prompt: config.system_prompt,
+    history: history.length > 0 ? history : undefined,
+    callable_agents: callableAgents.value,
+  }
+  // 仅当模型支持思考时，传入 enable_thinking
+  if (thinkingCapability.value.mode !== ThinkingMode.NotSupported) {
+    testPayload.enable_thinking = thinkingEnabled.value
+  }
+
+  // 启动思考计时器
+  startThinkingTimer()
+
   currentStreamController = agentApi.testStream(
     agentId,
-    {
-      message: content,
-      llm_config_id: config.llm_config_id,
-      system_prompt: config.system_prompt,
-      callable_agents: callableAgents.value
-    },
-    // onEvent: 每收到一个 SSE 事件
+    testPayload,
+    // onEvent: 每收到一个 SSE 事件 — 构建有序 blocks
     (event) => {
-      const step: ChatStep = {
-        type: event.type as ChatStep['type'],
-        content: event.data.content,
-        agent_id: event.data.agent_id,
-        tool_name: event.data.tool_name,
-        arguments: event.data.arguments,
-        error: event.data.error
-      }
+      const blocks = assistantMsg.blocks!
 
-      // token 类型：追加到 content（打字机效果）
-      if (event.type === 'token') {
-        assistantMsg.content += event.data.content || ''
-      }
-      // conclusion: 如果之前没有 token 流（非流式 LLM），用 conclusion 作为最终内容
-      else if (event.type === 'conclusion') {
-        if (!assistantMsg.content) {
-          assistantMsg.content = event.data.content || ''
+      // ===== thinking: 思考 token（实时流式，逐 token 追加） =====
+      if (event.type === 'thinking') {
+        const thinkingContent = event.data.content || ''
+        if (!thinkingContent) return // 空思考跳过
+
+        const lastBlock = blocks[blocks.length - 1]
+        if (lastBlock && lastBlock.type === 'thinking' && (lastBlock as ThinkingBlock).streaming) {
+          // 追加到当前思考块
+          ;(lastBlock as ThinkingBlock).content += thinkingContent
+        } else {
+          // 创建新的思考块
+          blocks.push({
+            type: 'thinking',
+            content: thinkingContent,
+            streaming: true,
+            expanded: true,
+            startTime: Date.now(),
+          } as ThinkingBlock)
         }
       }
-      // final: 后端最终事件
+      // ===== token: 内容 token（打字机效果） =====
+      else if (event.type === 'token') {
+        const tokenContent = event.data.content || ''
+        // 结束当前思考块（如果有）
+        endStreamingThinkingBlock(blocks)
+
+        const lastBlock = blocks[blocks.length - 1]
+        if (lastBlock && lastBlock.type === 'content' && (lastBlock as ContentBlock).streaming) {
+          ;(lastBlock as ContentBlock).content += tokenContent
+        } else {
+          blocks.push({
+            type: 'content',
+            content: tokenContent,
+            streaming: true,
+          } as ContentBlock)
+        }
+        assistantMsg.content += tokenContent // 累积完整内容用于历史
+      }
+      // ===== tool_call: 工具调用开始 =====
+      else if (event.type === 'tool_call') {
+        endStreamingThinkingBlock(blocks)
+        endStreamingContentBlock(blocks)
+
+        // 清理内容中的 tool_code/JSON 指令残留
+        const lastContentBlock = blocks.filter(b => b.type === 'content').pop() as ContentBlock | undefined
+        if (lastContentBlock) {
+          const lower = lastContentBlock.content.toLowerCase()
+          if (lower.includes('tool_code') || lower.includes('call_agent') || lower.includes('"action"')) {
+            lastContentBlock.content = ''
+            // 同步清理 assistantMsg.content
+            assistantMsg.content = ''
+          }
+        }
+
+        blocks.push({
+          type: 'tool',
+          toolName: event.data.tool_name || '',
+          toolId: event.data.tool_id,
+          arguments: event.data.arguments,
+          agentId: event.data.agent_id,
+          status: 'calling',
+          expanded: false,
+          traceId: event.data.trace_id,
+          spanId: event.data.span_id,
+          parentSpanId: event.data.parent_span_id,
+        } as ToolBlock)
+      }
+      // ===== tool_result: 工具调用完成 =====
+      else if (event.type === 'tool_result') {
+        for (let i = blocks.length - 1; i >= 0; i--) {
+          const b = blocks[i]
+          if (b.type === 'tool' && (b as ToolBlock).status === 'calling') {
+            ;(b as ToolBlock).status = 'done'
+            ;(b as ToolBlock).result = event.data.content
+            ;(b as ToolBlock).durationMs = event.data.duration_ms
+            break
+          }
+        }
+      }
+      // ===== tool_error: 工具调用失败 =====
+      else if (event.type === 'tool_error') {
+        for (let i = blocks.length - 1; i >= 0; i--) {
+          const b = blocks[i]
+          if (b.type === 'tool' && (b as ToolBlock).status === 'calling') {
+            ;(b as ToolBlock).status = 'error'
+            ;(b as ToolBlock).error = event.data.error
+            ;(b as ToolBlock).durationMs = event.data.duration_ms
+            break
+          }
+        }
+      }
+      // ===== conclusion: 最终结论（非流式 LLM 场景） =====
+      else if (event.type === 'conclusion') {
+        endStreamingThinkingBlock(blocks)
+        if (!assistantMsg.content) {
+          assistantMsg.content = event.data.content || ''
+          blocks.push({
+            type: 'content',
+            content: event.data.content || '',
+            streaming: false,
+          } as ContentBlock)
+        }
+      }
+      // ===== final: 后端最终事件 =====
       else if (event.type === 'final') {
         if (!assistantMsg.content) {
           assistantMsg.content = event.data.message || ''
-        }
-      } else if (event.type === 'tool_call') {
-        // 如果模型输出了 tool_code / JSON 指令，清理显示内容
-        const contentLower = assistantMsg.content.toLowerCase()
-        if (contentLower.includes('tool_code') || contentLower.includes('call_agent') || contentLower.includes('"action"')) {
-          assistantMsg.content = ''
-        }
-      }
-
-      // 所有非 token 类型的 step 都记录到 steps 中展示
-      if (event.type !== 'token' && event.type !== 'final') {
-        if (step.type === 'thinking' && !step.content) {
-          // 空思考不展示
-        } else {
-          assistantMsg.steps!.push(step)
+          blocks.push({
+            type: 'content',
+            content: event.data.message || '',
+            streaming: false,
+          } as ContentBlock)
         }
       }
 
@@ -1449,25 +1775,51 @@ const sendMessage = async () => {
     },
     // onError
     (error) => {
-      assistantMsg.content = assistantMsg.content || `错误: ${error.message}`
+      stopThinkingTimer()
+      if (!assistantMsg.content) {
+        assistantMsg.content = `错误: ${error.message}`
+        assistantMsg.blocks!.push({
+          type: 'content',
+          content: `错误: ${error.message}`,
+          streaming: false,
+        } as ContentBlock)
+      }
       assistantMsg.streaming = false
       chatLoading.value = false
       messages.value = [...messages.value]
     },
     // onDone
     () => {
+      stopThinkingTimer()
+      // 结束所有正在流式的 block
+      for (const block of assistantMsg.blocks || []) {
+        if (block.type === 'thinking') {
+          ;(block as ThinkingBlock).streaming = false
+          ;(block as ThinkingBlock).expanded = false // 完成后自动折叠
+          if (!(block as ThinkingBlock).endTime) {
+            ;(block as ThinkingBlock).endTime = Date.now()
+          }
+        } else if (block.type === 'content') {
+          ;(block as ContentBlock).streaming = false
+        }
+      }
       assistantMsg.streaming = false
       chatLoading.value = false
       currentStreamController = null
       messages.value = [...messages.value]
       nextTick(() => scrollToBottom())
+
+      // 流式结束后自动保存对话到后端
+      saveMessages()
     }
   )
 }
 
 // 清空对话
 const clearMessages = () => {
+  stopThinkingTimer()
   messages.value = []
+  chatSessionId.value = '' // 重置，下次发消息时会创建新会话
 }
 
 // 滚动到底部
@@ -1516,6 +1868,7 @@ onDeactivated(() => {
 
 onUnmounted(() => {
   stopStatusPolling()
+  stopThinkingTimer()
   window.removeEventListener('resize', checkMobileView)
   document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
@@ -1596,6 +1949,20 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+
+.thinking-label {
+  display: flex;
+  align-items: center;
+}
+
+.thinking-control {
+  display: flex;
+  flex-direction: column;
+}
+
+.thinking-toggle-item {
+  margin-bottom: 8px;
 }
 
 .link {
@@ -1837,141 +2204,255 @@ onUnmounted(() => {
   40% { transform: scale(1); opacity: 1; }
 }
 
-/* 思考链 steps - 统一折叠 */
-.message-steps-details {
-  margin-top: 12px;
-  border: none;
+/* ===== 思考块（Claude/DeepSeek 风格） ===== */
+.thinking-block {
+  margin-bottom: 12px;
+  border-left: 2px solid #d4d4d8;
+  padding-left: 12px;
+  transition: border-color 0.3s;
 }
 
-.message-steps-details > summary {
-  list-style: none;
-  cursor: pointer;
-  padding: 10px 14px;
-  background: #f7f8fa;
-  border-radius: 8px;
-  font-size: 13px;
-  color: #606266;
+.thinking-block.is-streaming {
+  border-left-color: #a78bfa;
+}
+
+.thinking-header {
   display: flex;
   align-items: center;
   gap: 8px;
-  transition: all 0.2s;
-  border: 1px solid transparent;
+  cursor: pointer;
+  padding: 6px 0;
+  user-select: none;
+  font-size: 13px;
+  color: #71717a;
+  transition: color 0.2s;
 }
 
-.message-steps-details > summary:hover {
-  background: #f0f2f5;
-  border-color: #e4e7ed;
+.thinking-header:hover {
+  color: #52525b;
 }
 
-.message-steps-details > summary::-webkit-details-marker {
-  display: none;
+.thinking-indicator {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
 }
 
-.steps-icon {
-  font-size: 16px;
-  line-height: 1;
+.thinking-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid #e4e4e7;
+  border-top-color: #a78bfa;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
 }
 
-.steps-label {
-  font-weight: 400;
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+.thinking-done-icon {
+  width: 16px;
+  height: 16px;
+  color: #a78bfa;
+}
+
+.thinking-label {
+  font-weight: 500;
   flex: 1;
 }
 
-.steps-count {
-  font-size: 12px;
-  color: #909399;
-  background: #fff;
-  padding: 2px 8px;
-  border-radius: 10px;
-}
-
-.message-steps {
-  margin-top: 10px;
-  padding: 10px 14px;
-  background: #fafbfc;
-  border-radius: 8px;
-}
-
-.step-item {
+.thinking-toggle {
+  flex-shrink: 0;
   display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px 14px;
-  margin-bottom: 10px;
-  border-radius: 8px;
+  align-items: center;
+}
+
+.thinking-toggle svg {
+  width: 12px;
+  height: 12px;
+  opacity: 0.5;
+  transition: transform 0.2s;
+}
+
+.thinking-content {
+  padding: 8px 0 12px 0;
   font-size: 13px;
   line-height: 1.7;
-  color: #606266;
-  background: #fff;
-  border: 1px solid #e8eaed;
+  color: #71717a;
 }
 
-.step-item:last-child {
-  margin-bottom: 0;
+.thinking-content :deep(.markdown-content) {
+  color: #71717a;
+  font-size: 13px;
 }
 
-.step-header {
+.thinking-content :deep(.markdown-content strong) {
+  color: #52525b;
+}
+
+/* 思考块展开/折叠动画 */
+.thinking-expand-enter-active,
+.thinking-expand-leave-active {
+  transition: all 0.25s ease;
+  overflow: hidden;
+  max-height: 2000px;
+}
+
+.thinking-expand-enter-from,
+.thinking-expand-leave-to {
+  max-height: 0;
+  opacity: 0;
+}
+
+/* ===== 工具调用块（ChatGPT 风格内联卡片） ===== */
+.tool-block {
+  margin-bottom: 12px;
+  border-radius: 8px;
+  border: 1px solid #e4e7ed;
+  background: #fafbfc;
+  overflow: hidden;
+  transition: all 0.2s;
+}
+
+.tool-block:hover {
+  border-color: #d4d4d8;
+}
+
+.tool-header {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-weight: 500;
-}
-
-.step-icon {
-  flex-shrink: 0;
-  font-size: 16px;
-  line-height: 1;
-}
-
-.step-label {
-  flex-shrink: 0;
-  font-weight: 500;
-  color: #606266;
+  padding: 10px 14px;
+  cursor: pointer;
+  user-select: none;
   font-size: 13px;
+  color: #52525b;
+  transition: background 0.2s;
 }
 
-.step-content {
-  padding-left: 24px;
-  color: #303133;
+.tool-header:hover {
+  background: #f4f4f5;
+}
+
+.tool-indicator {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+}
+
+.tool-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid #e4e4e7;
+  border-top-color: #3b82f6;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+.tool-done-icon {
+  width: 16px;
+  height: 16px;
+  color: #22c55e;
+}
+
+.tool-error-icon {
+  width: 16px;
+  height: 16px;
+  color: #ef4444;
+}
+
+.tool-name {
+  font-weight: 500;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-duration {
+  margin-left: auto;
+  font-size: 11px;
+  color: #a1a1aa;
+  background: #f4f4f5;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-family: 'SF Mono', 'Monaco', 'Menlo', monospace;
+  flex-shrink: 0;
+}
+
+.tool-toggle {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+}
+
+.tool-toggle svg {
+  width: 12px;
+  height: 12px;
+  opacity: 0.4;
+}
+
+.tool-detail {
+  padding: 0 14px 12px 14px;
+  border-top: 1px solid #e4e7ed;
+}
+
+.tool-result-content {
+  padding-top: 10px;
   font-size: 13px;
   line-height: 1.7;
+  color: #374151;
+  max-height: 300px;
+  overflow-y: auto;
 }
 
-.step-subsection {
-  margin-top: 8px;
+.tool-error-content {
+  padding-top: 10px;
+  font-size: 13px;
+  color: #ef4444;
+  line-height: 1.6;
 }
 
-.step-subtitle {
-  font-size: 12px;
-  font-weight: 600;
-  color: #909399;
-  margin-bottom: 6px;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
+/* 工具状态变化 */
+.tool-status-calling {
+  border-color: #bfdbfe;
+  background: #f0f7ff;
 }
 
-.step-text {
-  word-break: break-word;
-  color: #606266;
+.tool-status-error {
+  border-color: #fecaca;
+  background: #fef2f2;
 }
 
-.step-thinking {
-  background: #f9f9fb;
+/* 工具展开/折叠动画 */
+.tool-expand-enter-active,
+.tool-expand-leave-active {
+  transition: all 0.2s ease;
+  overflow: hidden;
 }
 
-.step-tool {
-  background: #f5f9ff;
-  border-color: #d9ecff;
+.tool-expand-enter-from,
+.tool-expand-leave-to {
+  opacity: 0;
 }
 
-.step-error {
-  color: #f56c6c;
+/* ===== 内容块 ===== */
+.content-block {
+  font-size: 14px;
+  line-height: 1.8;
+  color: #1f2937;
 }
 
 /* 流式打字光标 */
 .cursor-blink {
   animation: blink 1s step-end infinite;
-  color: #409eff;
+  color: #a78bfa;
   font-weight: bold;
 }
 

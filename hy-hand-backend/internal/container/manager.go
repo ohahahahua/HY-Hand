@@ -107,6 +107,26 @@ func (m *Manager) StartAgent(ctx context.Context, config *AgentContainerConfig) 
 		fmt.Sprintf("API_BASE_URL=%s", m.registryURL),          // 主服务 API 地址
 		fmt.Sprintf("AGENT_EXTERNAL_URL_BASE=%s", externalURLBase), // 外部访问 URL 前缀
 	}
+
+	// 传递数据库配置，供 Agent 容器写入监控数据
+	dbEnvKeys := []string{"DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME"}
+	for _, key := range dbEnvKeys {
+		if val := os.Getenv(key); val != "" {
+			env = append(env, fmt.Sprintf("%s=%s", key, val))
+		}
+	}
+	// 容器内连接 postgres 服务名（Docker 网络内）
+	// 如果 DB_HOST 未设置，默认用 "postgres"（docker-compose 服务名）
+	hasDBHost := false
+	for _, e := range env {
+		if len(e) > 8 && e[:8] == "DB_HOST=" {
+			hasDBHost = true
+			break
+		}
+	}
+	if !hasDBHost {
+		env = append(env, "DB_HOST=postgres")
+	}
 	
 	// 如果配置了代理，添加代理环境变量
 	if config.Proxy != "" {

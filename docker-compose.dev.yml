@@ -69,8 +69,8 @@ services:
     container_name: hy-hand-api-dev
     # 不对外暴露端口，通过 Traefik 8081 转发
     environment:
-      GEMINI_MOCK_ENABLED: "true"
-      GEMINI_MOCK_URL: "http://gemini-mock:8090/v1beta"
+      GEMINI_MOCK_ENABLED: "false"
+      # GEMINI_MOCK_URL: "http://gemini-mock:8090/v1beta"  # Mock 模式已关闭，使用真实 Gemini API
       DB_HOST: postgres
       DB_PORT: 5432
       DB_USER: postgres
