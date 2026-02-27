@@ -62,7 +62,7 @@ hy-hand-frontend/
 ## 快速开始
 
 ### 前置要求
-- Go 1.21+
+- Go 1.25+
 - Node.js 18+
 - PostgreSQL 15+
 - Docker (可选)
