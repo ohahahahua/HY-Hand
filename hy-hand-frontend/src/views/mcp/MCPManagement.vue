@@ -157,7 +157,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed } from 'vue'
+import { ref, reactive, computed, onActivated } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox, type FormInstance } from 'element-plus'
 import { http } from '@/api/request'
@@ -358,6 +358,11 @@ const handleImportSubmit = async () => {
 
 // 初始加载
 loadData()
+
+// 从 keep-alive 缓存激活时刷新数据
+onActivated(() => {
+  loadData()
+})
 </script>
 
 <style scoped>

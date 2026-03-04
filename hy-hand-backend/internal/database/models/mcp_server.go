@@ -27,7 +27,7 @@ type MCPServer struct {
 	Source string `gorm:"type:varchar(50);default:'manual';index:idx_mcp_source" json:"source"`
 
 	// Push 模式字段
-	MCPToken      string     `gorm:"type:varchar(255);uniqueIndex:idx_mcp_token" json:"-"` // MCP 身份 Token（不返回前端）
+	MCPToken      *string    `gorm:"type:varchar(255);uniqueIndex:idx_mcp_token" json:"-"` // MCP 身份 Token（不返回前端），nil 表示非 Push 模式
 	VersionToken  string     `gorm:"type:varchar(255)" json:"version_token,omitempty"`     // 外部 MCP 上报的版本标识
 	LastHeartbeat *time.Time `gorm:"type:timestamp" json:"last_heartbeat,omitempty"`       // 最后心跳时间
 
@@ -49,11 +49,13 @@ func (MCPServer) TableName() string {
 // 系统 Agent 类型常量
 const (
 	SystemAgentTypeCapabilityExtractor = "capability-extractor" // 能力提取 Agent
+	SystemAgentTypePromptRenderer      = "prompt-renderer"      // 提示词渲染 Agent
 )
 
 // 系统 Agent ID 常量（固定 ID，便于引用）
 const (
 	SystemAgentIDCapabilityExtractor = "system-capability-extractor"
+	SystemAgentIDPromptRenderer      = "system-prompt-renderer"
 )
 
 // 系统 Agent 默认配置
@@ -85,6 +87,33 @@ var SystemAgentDefaults = map[string]struct {
 如果无法识别出明确的业务能力，返回空数组 []
 
 只返回 JSON 数组，不要有其他文字。`,
+		},
+	},
+	SystemAgentIDPromptRenderer: {
+		Name:        "提示词渲染 Agent",
+		Description: "系统内置 Agent，用于在主任务前完成提示词参数补全与渲染，返回结构化渲染结果。",
+		Config: JSONB{
+			"system_prompt": `你是“提示词渲染子Agent”。
+
+目标：
+1) 根据 system_prompt 模板、prompt_params、用户输入与历史上下文判断参数是否齐全；
+2) 对可自动获取的数据可调用工具补齐；
+3) 输出结构化 JSON，供主流程决定继续执行或追问用户。
+
+输出必须是 JSON，不要输出其它文字：
+{
+  "status": "completed | missing_params | failed",
+  "rendered_system_prompt": "string",
+  "missing_params": [{"key":"source:path","source":"user|mcp|session|agent","path":"..."}],
+  "ask_message": "缺参时对用户的最小必要追问",
+  "error": "失败时错误说明",
+  "debug_steps": []
+}
+
+约束：
+- 不编造参数值；
+- 如果参数不全，优先最小追问；
+- 仅当可确定渲染完成时返回 completed。`,
 		},
 	},
 }

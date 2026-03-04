@@ -1,5 +1,10 @@
 package capabilities
 
+import (
+	"sort"
+	"strings"
+)
+
 // Capability 能力定义
 type Capability struct {
 	ID          string            `json:"id"`           // 能力标识
@@ -64,7 +69,18 @@ var AllCapabilities = map[string]*Capability{
 		Description: "支持分析和理解图片内容，可回答关于图片的问题",
 		Category:    "multimodal",
 		Provider:    []string{"openai", "gemini", "anthropic", "qwen"},
-		Models:      []string{"gpt-4o", "gpt-4o-mini", "gemini-1.5-pro", "gemini-1.5-flash", "claude-3-5-sonnet", "qwen-vl-max"},
+		Models: []string{
+			// OpenAI（前缀匹配覆盖 gpt-4o-2024-11-20 等版本号）
+			"gpt-4o", "gpt-4o-mini",
+			// Gemini 1.5/2.x/3
+			"gemini-1.5-pro", "gemini-1.5-flash",
+			"gemini-2.0-flash", "gemini-2.5-pro", "gemini-2.5-flash",
+			"gemini-3-pro-preview", "gemini-3-flash-preview",
+			// Claude
+			"claude-3-5-sonnet",
+			// Qwen VL 系列（qwen-vl-max/plus, qwen3-vl-plus/flash 等）
+			"qwen-vl-max", "qwen-vl-plus", "qwen3-vl-plus", "qwen3-vl-flash",
+		},
 		APIType:     "standard",
 		Usage:       "在消息中包含 image_url 或 base64 编码的图片",
 		Example:     `{"type": "image_url", "image_url": {"url": "https://..."}}`,
@@ -75,7 +91,11 @@ var AllCapabilities = map[string]*Capability{
 		Description: "支持分析和理解音频内容，包括语音转文字和音频问答",
 		Category:    "multimodal",
 		Provider:    []string{"gemini"},
-		Models:      []string{"gemini-1.5-pro", "gemini-1.5-flash"},
+		Models: []string{
+			"gemini-1.5-pro", "gemini-1.5-flash",
+			"gemini-2.0-flash", "gemini-2.5-pro", "gemini-2.5-flash",
+			"gemini-3-pro-preview", "gemini-3-flash-preview",
+		},
 		APIType:     "standard",
 		Usage:       "在消息中包含音频文件",
 	},
@@ -85,7 +105,11 @@ var AllCapabilities = map[string]*Capability{
 		Description: "支持分析和理解视频内容，可回答关于视频的问题",
 		Category:    "multimodal",
 		Provider:    []string{"gemini"},
-		Models:      []string{"gemini-1.5-pro", "gemini-1.5-flash"},
+		Models: []string{
+			"gemini-1.5-pro", "gemini-1.5-flash",
+			"gemini-2.0-flash", "gemini-2.5-pro", "gemini-2.5-flash",
+			"gemini-3-pro-preview", "gemini-3-flash-preview",
+		},
 		APIType:     "standard",
 		Usage:       "在消息中包含视频文件或 YouTube 链接",
 	},
@@ -108,7 +132,7 @@ var AllCapabilities = map[string]*Capability{
 		Category:    "advanced",
 		Provider:    []string{"openai", "anthropic", "gemini", "qwen", "deepseek", "custom"},
 		Models: []string{
-			// OpenAI 推理模型（始终思考）
+			// OpenAI 推理模型（始终思考）（前缀匹配覆盖版本号）
 			"gpt-5", "gpt-5.1", "gpt-5.2", "gpt-5-mini", "gpt-5-nano",
 			"o1", "o3", "o3-mini", "o3-pro", "o4-mini",
 			// Claude（混合模式）
@@ -118,10 +142,10 @@ var AllCapabilities = map[string]*Capability{
 			"gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-deep-think",
 			// DeepSeek（混合/仅思考）
 			"deepseek-reasoner", "deepseek-r1", "deepseek-chat",
-			// Qwen3（混合/仅思考）
+			// Qwen3/Qwen3.5（混合/仅思考）
 			"qwen3-235b-a22b", "qwen3-32b", "qwen3-30b-a3b", "qwen3-14b", "qwen3-8b",
-			"qwen3-max", "qwen-plus", "qwen-turbo", "qwen-flash",
-			"qwq-plus", "qwq-32b",
+			"qwen3-max", "qwen3-max-thinking", "qwen-plus", "qwen-turbo", "qwen-flash",
+			"qwq-plus", "qwq-32b", "qvq-max", "qvq-plus",
 			// GLM（混合模式）
 			"glm-4.5", "glm-4.6", "glm-4.7",
 			// Kimi（仅思考）
@@ -156,7 +180,11 @@ var AllCapabilities = map[string]*Capability{
 		Description: "支持实时搜索互联网获取最新信息，并基于搜索结果回答问题",
 		Category:    "advanced",
 		Provider:    []string{"gemini"},
-		Models:      []string{"gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.0-flash"},
+		Models: []string{
+			"gemini-1.5-pro", "gemini-1.5-flash",
+			"gemini-2.0-flash", "gemini-2.5-pro", "gemini-2.5-flash",
+			"gemini-3-pro-preview", "gemini-3-flash-preview",
+		},
 		APIType:     "standard",
 		Usage:       "在请求中启用 google_search 工具",
 	},
@@ -166,7 +194,11 @@ var AllCapabilities = map[string]*Capability{
 		Description: "支持在安全沙箱中执行代码，可用于数据分析、计算验证等任务",
 		Category:    "advanced",
 		Provider:    []string{"gemini"},
-		Models:      []string{"gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.0-flash"},
+		Models: []string{
+			"gemini-1.5-pro", "gemini-1.5-flash",
+			"gemini-2.0-flash", "gemini-2.5-pro", "gemini-2.5-flash",
+			"gemini-3-pro-preview", "gemini-3-flash-preview",
+		},
 		APIType:     "standard",
 		Usage:       "在请求中启用 code_execution 工具",
 	},
@@ -178,7 +210,12 @@ var AllCapabilities = map[string]*Capability{
 		Description: "支持处理超长文本（>100K tokens），适合文档分析、长文总结等任务",
 		Category:    "context",
 		Provider:    []string{"gemini", "anthropic", "qwen"},
-		Models:      []string{"gemini-1.5-pro", "gemini-1.5-flash", "claude-3-5-sonnet", "qwen-long"},
+		Models: []string{
+			"gemini-1.5-pro", "gemini-1.5-flash",
+			"gemini-2.0-flash", "gemini-2.5-pro", "gemini-2.5-flash",
+			"gemini-3-pro-preview", "gemini-3-flash-preview",
+			"claude-3-5-sonnet", "qwen-long",
+		},
 		APIType:     "standard",
 		Usage:       "直接发送长文本，模型自动处理",
 	},
@@ -212,6 +249,25 @@ func GetCapabilitiesByProvider(provider string) []*Capability {
 	return caps
 }
 
+// modelMatches 判断模型是否匹配能力定义的模式
+// 支持精确匹配和前缀匹配：model 等于 pattern，或 model 以 pattern+"-" 开头（用于版本号如 gpt-4o-2024-11-20）
+// 按 pattern 长度从长到短检查，避免 "gpt-4o" 错误匹配 "gpt-4o-mini"
+func modelMatches(model string, patterns []string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	// 按长度降序，优先匹配更具体的模式
+	sorted := make([]string, len(patterns))
+	copy(sorted, patterns)
+	sort.Slice(sorted, func(i, j int) bool { return len(sorted[i]) > len(sorted[j]) })
+	for _, p := range sorted {
+		if model == p || strings.HasPrefix(model, p+"-") {
+			return true
+		}
+	}
+	return false
+}
+
 // GetCapabilitiesByModel 获取模型支持的所有能力
 func GetCapabilitiesByModel(provider, model string) []*Capability {
 	var caps []*Capability
@@ -228,17 +284,14 @@ func GetCapabilitiesByModel(provider, model string) []*Capability {
 			continue
 		}
 
-		// 检查模型（空列表表示所有模型都支持）
+		// 检查模型（空列表表示该提供商所有模型都支持）
 		if len(cap.Models) == 0 {
 			caps = append(caps, cap)
 			continue
 		}
 
-		for _, m := range cap.Models {
-			if m == model {
-				caps = append(caps, cap)
-				break
-			}
+		if modelMatches(model, cap.Models) {
+			caps = append(caps, cap)
 		}
 	}
 	return caps

@@ -2,9 +2,12 @@ package chat
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -20,6 +23,7 @@ type Step struct {
 	Content      string                 `json:"content,omitempty"`   // 文本内容
 	AgentID      string                 `json:"agent_id,omitempty"`  // 相关 Agent ID
 	ToolName     string                 `json:"tool_name,omitempty"` // 工具名称
+	MCPServerID  string                 `json:"mcp_server_id,omitempty"`
 	ToolID       string                 `json:"tool_id,omitempty"`   // 工具调用 ID
 	Arguments    string                 `json:"arguments,omitempty"` // 工具参数 (JSON)
 	Error        string                 `json:"error,omitempty"`     // 错误信息
@@ -51,6 +55,7 @@ type CallAgentFunc func(ctx context.Context, agentID, message string) (string, e
 // MCPToolRef 引用一个 MCP 工具及其所属服务器
 // 用于将 MCP Server 上的工具映射为 LLM function calling 的 tool
 type MCPToolRef struct {
+	ServerID    string                 `json:"server_id"`
 	ServerURL   string                 `json:"server_url"`    // MCP Server URL
 	ServerName  string                 `json:"server_name"`   // MCP Server 名称（用于显示）
 	ToolName    string                 `json:"tool_name"`     // MCP Server 上的原始工具名
@@ -62,6 +67,29 @@ type MCPToolRef struct {
 // CallMCPToolFunc 调用 MCP 工具的函数签名
 // 由调用方注入具体实现（通过 MCPClient HTTP 调用 MCP Server）
 type CallMCPToolFunc func(ctx context.Context, serverURL, toolName string, arguments map[string]interface{}) (string, error)
+
+// PromptParam 提示词参数配置（来自 agent.config.prompt_params）
+type PromptParam struct {
+	Key         string                 `json:"key"`
+	Source      string                 `json:"source"`
+	Path        string                 `json:"path"`
+	Required    bool                   `json:"required"`
+	Default     string                 `json:"default"`
+	Value       string                 `json:"value"`
+	MCPServerID string                 `json:"mcp_server_id"`
+	ToolName    string                 `json:"tool_name"`
+	MCPArgs     map[string]interface{} `json:"mcp_args"`
+}
+
+// PromptRenderResult 渲染子 Agent 返回的结构化结果
+type PromptRenderResult struct {
+	Status               string                   `json:"status"` // completed | missing_params | failed
+	RenderedSystemPrompt string                   `json:"rendered_system_prompt"`
+	MissingParams        []map[string]interface{} `json:"missing_params,omitempty"`
+	AskMessage           string                   `json:"ask_message,omitempty"`
+	Error                string                   `json:"error,omitempty"`
+	DebugSteps           []map[string]interface{} `json:"debug_steps,omitempty"`
+}
 
 // StepCallback 步骤回调函数，每产生一个 Step 立即调用
 // 用于 SSE 流式推送等场景；不设置时 steps 仅累积在最终结果中
@@ -82,12 +110,16 @@ type ChatConfig struct {
 	MCPTools           []MCPToolRef    // MCP 工具列表（来自绑定的 MCP Server）
 	CallMCPToolFn      CallMCPToolFunc // 调用 MCP 工具的函数
 	Logger             logger.Logger
-	MaxIterations      int                 // 最大迭代次数，默认 5
+	MaxIterations      int                 // 最大迭代次数，0 时默认 50
 	OnStep             StepCallback        // 实时步骤回调（可选，流式场景使用）
 	MonitoringService  *monitoring.Service // 可选：注入后自动持久化调用链
 	AgentID            string              // 当前执行的 Agent ID（用于监控记录）
 	SessionID          string              // 会话 ID（用于将多轮对话聚合为一个监控会话）
 	EnableThinking     *bool               // 是否开启深度思考（nil=模型默认, true=开启, false=关闭）
+	PromptParams       []PromptParam       // 提示词参数（后端渲染）
+	UserAttachments    []llm.ContentPart   // 用户消息附件（图片等），用于 vision 模型
+	VisionSupported    bool                // 模型是否支持 vision（为 true 时注入 fetch_media 内置工具）
+	FetchMediaProxyURL string              // fetch_media 拉取 URL 时使用的代理（可选）
 }
 
 // LLMConfigInfo LLM 配置摘要信息（仅用于日志打印）
@@ -107,7 +139,7 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 
 	maxIterations := cfg.MaxIterations
 	if maxIterations <= 0 {
-		maxIterations = 20 // 默认 20 轮，支持复杂多步推理
+		maxIterations = 50 // 默认 50 轮，支持复杂多步推理
 	}
 
 	log := cfg.Logger
@@ -293,7 +325,8 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 	if toolClient, ok := cfg.LLMClient.(llm.ToolCapableClient); ok && toolClient.SupportsTools() {
 		supportsTools = true
 	}
-	enhancedPrompt := BuildEnhancedSystemPrompt(cfg.SystemPrompt, cfg.CallableAgents, cfg.MCPTools, supportsTools)
+	// 提示词渲染阶段已由上游网关处理（可能由渲染子 Agent 完成），这里仅消费最终 system prompt。
+	enhancedPrompt := BuildEnhancedSystemPrompt(cfg.SystemPrompt, cfg.CallableAgents, cfg.MCPTools, supportsTools, cfg.VisionSupported)
 	if log != nil {
 		if cfg.SystemPrompt == "" {
 			log.Info("ChatConfig.SystemPrompt: empty")
@@ -314,16 +347,24 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 			Content: enhancedPrompt,
 		})
 	}
-
-	// 过滤并截断历史消息
+	// 过滤并截断历史消息（保留 tool 消息与 tool_calls，符合 OpenAI 规范）
 	var validHistory []llm.Message
 	for _, h := range cfg.History {
-		if h.Role == "user" || h.Role == "assistant" {
-			validHistory = append(validHistory, llm.Message{
-				Role:    h.Role,
-				Content: h.Content,
-			})
+		if h.Role != "user" && h.Role != "assistant" && h.Role != "tool" {
+			continue
 		}
+		m := llm.Message{Role: h.Role, Content: h.Content}
+		if len(h.ContentParts) > 0 {
+			m.ContentParts = h.ContentParts
+		}
+		if h.Role == "assistant" && len(h.ToolCalls) > 0 {
+			m.ToolCalls = h.ToolCalls
+		}
+		if h.Role == "tool" {
+			m.ToolCallID = h.ToolCallID
+			m.Name = h.Name
+		}
+		validHistory = append(validHistory, m)
 	}
 
 	// 应用历史长度限制：只保留最近的 N 条消息
@@ -341,10 +382,29 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 	}
 
 	messages = append(messages, validHistory...)
-	messages = append(messages, llm.Message{
-		Role:    "user",
-		Content: userMessage,
-	})
+
+	// 当前用户消息：有附件时使用 ContentParts（vision），否则用 Content
+	userMsg := llm.Message{Role: "user", Content: userMessage}
+	if len(cfg.UserAttachments) > 0 {
+		parts := make([]llm.ContentPart, 0, 1+len(cfg.UserAttachments))
+		if userMessage != "" {
+			parts = append(parts, llm.ContentPart{Type: "text", Text: userMessage})
+		}
+		for _, att := range cfg.UserAttachments {
+			if att.Type == "image_url" && att.ImageURL != "" {
+				parts = append(parts, att)
+			}
+		}
+		if len(parts) > 0 {
+			userMsg.Content = ""
+			userMsg.ContentParts = parts
+			if log != nil {
+				img, vid := countMediaParts(parts)
+				log.Info("LLM 收到用户附件: 图片=%d 视频=%d（将随首轮消息发送给模型）", img, vid)
+			}
+		}
+	}
+	messages = append(messages, userMsg)
 	if log != nil {
 		truncated := originalLen - len(validHistory)
 		if truncated > 0 {
@@ -364,7 +424,7 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 
 		// 优先使用 tool calling（如果模型支持）
 		if toolClient, ok := cfg.LLMClient.(llm.ToolCapableClient); ok && toolClient.SupportsTools() {
-			tools, mcpToolMap := buildAllTools(cfg.CallableAgents, cfg.MCPTools)
+			tools, mcpToolMap := buildAllTools(cfg.CallableAgents, cfg.MCPTools, cfg.VisionSupported)
 
 			var response *llm.Response
 			var err error
@@ -441,8 +501,15 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 				return result, nil
 			}
 
-			// LLM 在调用工具的同时可能输出了思考内容（非流式场景）
-			// 这里不再直接透传原始内容，避免输出 tool_code / JSON 指令
+			// 有 tool calls 且模型输出了文本：作为中间回复推送给用户（ReAct 步骤摘要）
+			// 流式场景下 Content 已通过 OnToken 推送，避免重复
+			if !thinkingStreamed && strings.TrimSpace(response.Message.Content) != "" {
+				emitStep(Step{
+					Type:      "intermediate",
+					Content:   strings.TrimSpace(response.Message.Content),
+					Timestamp: time.Now(),
+				})
+			}
 
 			// 记录 assistant 的 tool_calls
 			messages = append(messages, llm.Message{
@@ -451,12 +518,57 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 				ToolCalls: response.ToolCalls,
 			})
 
-			// 执行每个 tool_call（支持 call_agent + MCP 工具）
+			// create_plan 特例：若唯一的工具调用是 create_plan，进入 plan-execute 模式
+			if len(response.ToolCalls) == 1 && response.ToolCalls[0].Name == "create_plan" {
+				var planArgs struct {
+					Steps []string `json:"steps"`
+				}
+				if err := response.ToolCalls[0].ParseArguments(&planArgs); err == nil && len(planArgs.Steps) > 0 {
+					emitStep(Step{Type: "tool_call", ToolName: "create_plan", ToolID: response.ToolCalls[0].ID, Arguments: response.ToolCalls[0].Arguments, Timestamp: time.Now()})
+					streamClientForPlan, _ := cfg.LLMClient.(llm.StreamToolCapableClient)
+					planResult, planErr := runPlanExecute(ctx, cfg, messages, tools, planArgs.Steps, mcpToolMap, emitStep, log, monitorLLMCall, callWithRetry, monitorToolCall, response.ToolCalls[0].ID, streamClientForPlan)
+					if planErr != nil {
+						if log != nil {
+							log.Error("runPlanExecute failed: %v", planErr)
+						}
+						emitStep(Step{Type: "tool_error", ToolName: "create_plan", Error: planErr.Error(), Timestamp: time.Now()})
+						messages = append(messages, llm.Message{Role: "tool", ToolCallID: response.ToolCalls[0].ID, Name: "create_plan", Content: planErr.Error()})
+						continue
+					}
+					if planResult != nil {
+						endTaskMonitoring("completed", planResult, nil)
+						return planResult, nil
+					}
+				}
+			}
+
+			// 执行每个 tool_call（支持 call_agent + fetch_media + MCP 工具）
+			var fetchedMediaParts []llm.ContentPart
 			for _, tc := range response.ToolCalls {
 				var toolResult string
 				var step Step
 
-				if tc.Name == "call_agent" {
+				if tc.Name == "create_plan" {
+					toolResult = "create_plan 需作为唯一工具调用使用；请重新规划后仅调用 create_plan"
+					step = Step{Type: "tool_error", ToolName: "create_plan", ToolID: tc.ID, Error: toolResult, Timestamp: time.Now()}
+				} else if tc.Name == "fetch_media" {
+					proxyURL := cfg.FetchMediaProxyURL
+					if proxyURL == "" && cfg.LLMConfigInfo != nil {
+						proxyURL = cfg.LLMConfigInfo.ProxyURL
+					}
+					tr, s, part := executeFetchMediaTool(ctx, tc, proxyURL)
+					toolResult, step = tr, s
+					if part != nil {
+						fetchedMediaParts = append(fetchedMediaParts, *part)
+					}
+					emitStep(Step{
+						Type:      "tool_call",
+						ToolName:  "fetch_media",
+						ToolID:    tc.ID,
+						Arguments: tc.Arguments,
+						Timestamp: time.Now(),
+					})
+				} else if tc.Name == "call_agent" {
 					// Agent 调用
 					var args callAgentToolArgs
 					agentName := tc.Name
@@ -497,11 +609,12 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 						displayName = ref.ServerName + "/" + ref.ToolName
 					}
 					emitStep(Step{
-						Type:      "tool_call",
-						ToolName:  displayName,
-						ToolID:    tc.ID,
-						Arguments: tc.Arguments,
-						Timestamp: time.Now(),
+						Type:        "tool_call",
+						ToolName:    displayName,
+						MCPServerID: ref.ServerID,
+						ToolID:      tc.ID,
+						Arguments:   tc.Arguments,
+						Timestamp:   time.Now(),
 					})
 
 					// 带监控的 MCP 工具调用
@@ -538,6 +651,22 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 					ToolCallID: tc.ID,
 					Content:    toolResult,
 				})
+			}
+
+			// 若有 fetch_media 成功拉取的媒体，注入合成 user 消息，让模型下一轮「看到」图片/视频进行分析
+			if len(fetchedMediaParts) > 0 {
+				parts := make([]llm.ContentPart, 0, 1+len(fetchedMediaParts))
+				parts = append(parts, llm.ContentPart{Type: "text", Text: "已从链接获取以下媒体内容，请分析。"})
+				parts = append(parts, fetchedMediaParts...)
+				messages = append(messages, llm.Message{
+					Role:        "user",
+					Content:     "",
+					ContentParts: parts,
+				})
+				if log != nil {
+					img, vid := countMediaParts(fetchedMediaParts)
+					log.Info("LLM 收到 fetch_media 拉取的媒体: 图片=%d 视频=%d（已注入下一轮供模型分析）", img, vid)
+				}
 			}
 			continue
 		}
@@ -687,6 +816,221 @@ type callAgentToolArgs struct {
 	Message   string `json:"message"`
 }
 
+var promptTokenRegex = regexp.MustCompile(`\{\{\s*([a-zA-Z_][\w-]*)\s*:\s*([a-zA-Z0-9_./-]+)(?:\|default=([^}]+))?\s*\}\}`)
+
+func renderSystemPromptWithParams(
+	template string,
+	params []PromptParam,
+	userMessage string,
+) string {
+	if strings.TrimSpace(template) == "" || len(params) == 0 {
+		return template
+	}
+
+	paramMap := map[string]PromptParam{}
+	for _, p := range params {
+		n := normalizePromptParam(p)
+		if n.Source == "" || n.Path == "" {
+			continue
+		}
+		paramMap[promptParamKey(n.Source, n.Path)] = n
+	}
+
+	resolveFromMap := func(source, path, inlineDefault string) (string, bool) {
+		key := promptParamKey(source, path)
+		p, hasParam := paramMap[key]
+		if !hasParam {
+			p = PromptParam{Source: source, Path: path, Required: inlineDefault == "", Default: inlineDefault}
+		}
+		if v := strings.TrimSpace(p.Value); v != "" {
+			return v, true
+		}
+		if source == "user" {
+			if v := strings.TrimSpace(extractUserParamValue(path, userMessage)); v != "" {
+				return v, true
+			}
+		}
+		finalDefault := strings.TrimSpace(p.Default)
+		if inlineDefault != "" {
+			finalDefault = inlineDefault
+		}
+		if finalDefault != "" {
+			return finalDefault, true
+		}
+		return "", false
+	}
+
+	return promptTokenRegex.ReplaceAllStringFunc(template, func(full string) string {
+		matches := promptTokenRegex.FindStringSubmatch(full)
+		if len(matches) < 3 {
+			return full
+		}
+		source := strings.TrimSpace(matches[1])
+		path := strings.TrimSpace(matches[2])
+		inlineDefault := ""
+		if len(matches) > 3 {
+			inlineDefault = strings.TrimSpace(matches[3])
+		}
+		if v, ok := resolveFromMap(source, path, inlineDefault); ok {
+			return v
+		}
+		// 必填参数未命中时保留原占位符，交由后续 LLM 继续处理。
+		return full
+	})
+}
+
+func promptParamKey(source, path string) string {
+	return strings.TrimSpace(source) + ":" + strings.TrimSpace(path)
+}
+
+func normalizePromptParam(p PromptParam) PromptParam {
+	n := p
+	n.Source = strings.TrimSpace(n.Source)
+	n.Path = strings.TrimSpace(n.Path)
+	n.Default = strings.TrimSpace(n.Default)
+	n.Value = strings.TrimSpace(n.Value)
+	n.MCPServerID = strings.TrimSpace(n.MCPServerID)
+	n.ToolName = strings.TrimSpace(n.ToolName)
+	if n.MCPArgs == nil {
+		n.MCPArgs = map[string]interface{}{}
+	}
+	if n.Source == "mcp" && (n.MCPServerID == "" || n.ToolName == "") {
+		if sid, tn, ok := splitMCPPath(n.Path); ok {
+			if n.MCPServerID == "" {
+				n.MCPServerID = sid
+			}
+			if n.ToolName == "" {
+				n.ToolName = tn
+			}
+		}
+	}
+	return n
+}
+
+func splitMCPPath(path string) (string, string, bool) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return "", "", false
+	}
+	idx := strings.Index(trimmed, "/")
+	if idx <= 0 || idx >= len(trimmed)-1 {
+		return "", "", false
+	}
+	return strings.TrimSpace(trimmed[:idx]), strings.TrimSpace(trimmed[idx+1:]), true
+}
+
+func detectMissingPromptParams(params []PromptParam, userMessage string) []PromptParam {
+	missing := make([]PromptParam, 0, len(params))
+	for _, p := range params {
+		n := normalizePromptParam(p)
+		if n.Source == "" || n.Path == "" {
+			continue
+		}
+		if !n.Required {
+			continue
+		}
+		if strings.TrimSpace(n.Value) != "" || strings.TrimSpace(n.Default) != "" {
+			continue
+		}
+		if n.Source == "user" && strings.TrimSpace(extractUserParamValue(n.Path, userMessage)) != "" {
+			continue
+		}
+		missing = append(missing, n)
+	}
+	return missing
+}
+
+func buildMissingParamItems(missing []PromptParam) []map[string]interface{} {
+	items := make([]map[string]interface{}, 0, len(missing))
+	for _, p := range missing {
+		item := map[string]interface{}{
+			"key":      promptParamKey(p.Source, p.Path),
+			"source":   p.Source,
+			"path":     p.Path,
+			"required": p.Required,
+		}
+		if p.Source == "mcp" {
+			item["mcp_server_id"] = p.MCPServerID
+			item["tool_name"] = p.ToolName
+			if len(p.MCPArgs) > 0 {
+				item["mcp_args"] = p.MCPArgs
+			}
+		}
+		items = append(items, item)
+	}
+	return items
+}
+
+func filterBlockingMissingParams(missing []PromptParam) []PromptParam {
+	blocking := make([]PromptParam, 0, len(missing))
+	for _, p := range missing {
+		// mcp 参数可由模型后续通过工具调用补齐，不作为硬阻断。
+		if strings.TrimSpace(p.Source) == "mcp" {
+			continue
+		}
+		blocking = append(blocking, p)
+	}
+	return blocking
+}
+
+func buildMissingParamQuestion(missing []PromptParam) string {
+	if len(missing) == 0 {
+		return "请先补充必要参数后再继续。"
+	}
+	names := make([]string, 0, len(missing))
+	for _, p := range missing {
+		n := strings.TrimSpace(p.Path)
+		if n == "" {
+			n = promptParamKey(p.Source, p.Path)
+		}
+		names = append(names, n)
+	}
+	return fmt.Sprintf("继续执行前还缺少必要参数：%s。请先补充这些信息，我再继续处理。", strings.Join(names, "、"))
+}
+
+func appendPromptParamGuidance(basePrompt string, allParams, missing []PromptParam) string {
+	if len(allParams) == 0 {
+		return basePrompt
+	}
+
+	sb := strings.Builder{}
+	sb.WriteString(basePrompt)
+	sb.WriteString("\n\n## 参数补全规则\n")
+	sb.WriteString("你需要先判断当前任务是否存在缺失参数，再决定继续执行还是先补全参数。\n")
+	sb.WriteString("优先顺序：\n")
+	sb.WriteString("1) 能从工具获取的参数，先调用工具获取；\n")
+	sb.WriteString("2) 无法自动获取的参数，向用户发起最小必要追问；\n")
+	sb.WriteString("3) 参数补全后再继续主任务。\n")
+	sb.WriteString("注意：不要编造参数值；对于缺失参数，必须先补全。\n")
+
+	if len(missing) > 0 {
+		missingJSON, _ := json.MarshalIndent(buildMissingParamItems(missing), "", "  ")
+		sb.WriteString("\n当前检测到的必填缺失参数：\n")
+		sb.WriteString("```json\n")
+		sb.Write(missingJSON)
+		sb.WriteString("\n```\n")
+	}
+
+	allJSON, _ := json.MarshalIndent(buildMissingParamItems(allParams), "", "  ")
+	sb.WriteString("\n可用参数定义：\n")
+	sb.WriteString("```json\n")
+	sb.Write(allJSON)
+	sb.WriteString("\n```\n")
+	return sb.String()
+}
+
+func extractUserParamValue(path, input string) string {
+	p := strings.ToLower(strings.TrimSpace(path))
+	text := strings.TrimSpace(input)
+	if text == "" {
+		return ""
+	}
+	if p == "" || p == "message" || p == "input" || p == "query" || p == "task" || p == "text" || p == "raw" {
+		return text
+	}
+	return ""
+}
+
 func buildCallAgentTool() llm.Tool {
 	return llm.Tool{
 		Name:        "call_agent",
@@ -752,9 +1096,425 @@ func executeCallAgentTool(ctx context.Context, tc llm.ToolCall, callableAgents [
 	return result, Step{Type: "tool_result", Content: result, AgentID: agentID, ToolName: agentName, Timestamp: time.Now()}
 }
 
-// buildAllTools 构建完整的 LLM 工具列表（call_agent + MCP 工具）
+// fetchMediaToolArgs fetch_media 工具参数
+type fetchMediaToolArgs struct {
+	URL string `json:"url"`
+}
+
+// buildFetchMediaTool 构建 fetch_media 内置工具
+func buildCreatePlanTool() llm.Tool {
+	return llm.Tool{
+		Name:        "create_plan",
+		Description: "将复杂任务拆分为多个步骤。调用此工具后，系统将按步骤依次执行，每步完成后你会收到结果并可用于下一步。适用于需要分步完成、且希望用户看到每步进展的任务。",
+		Parameters: map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"steps": map[string]interface{}{
+					"type":        "array",
+					"description": "步骤描述列表，每项为字符串，如 [\"Step1: 查询天气\", \"Step2: 根据天气推荐穿衣\"]",
+					"items":       map[string]string{"type": "string"},
+				},
+			},
+			"required": []string{"steps"},
+		},
+	}
+}
+
+func buildFetchMediaTool() llm.Tool {
+	return llm.Tool{
+		Name:        "fetch_media",
+		Description: "从 URL 拉取图片或视频内容，供模型进行视觉分析。当用户消息中出现图片/视频链接时，你必须调用此工具获取实际媒体后再回答，不能仅根据 URL 猜测。支持 HTTP/HTTPS 链接。",
+		Parameters: map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"url": map[string]interface{}{
+					"type":        "string",
+					"description": "图片或视频的完整 URL（如 https://example.com/image.png）",
+				},
+			},
+			"required": []string{"url"},
+		},
+	}
+}
+
+// executeFetchMediaTool 执行 fetch_media 工具
+func executeFetchMediaTool(ctx context.Context, tc llm.ToolCall, proxyURL string) (string, Step, *llm.ContentPart) {
+	var args fetchMediaToolArgs
+	if err := tc.ParseArguments(&args); err != nil {
+		errMsg := "invalid tool arguments: " + err.Error()
+		return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
+	}
+	urlStr := strings.TrimSpace(args.URL)
+	if urlStr == "" {
+		errMsg := "url is empty"
+		return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
+	}
+	if !strings.HasPrefix(strings.ToLower(urlStr), "http://") && !strings.HasPrefix(strings.ToLower(urlStr), "https://") {
+		errMsg := "only http/https URLs are allowed"
+		return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
+	}
+
+	client, err := llm.NewHTTPClient(proxyURL, 30*time.Second)
+	if err != nil {
+		return err.Error(), Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: err.Error(), Timestamp: time.Now()}, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
+	if err != nil {
+		return err.Error(), Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: err.Error(), Timestamp: time.Now()}, nil
+	}
+	req.Header.Set("User-Agent", "HY-Hand-Agent/1.0")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return err.Error(), Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: err.Error(), Timestamp: time.Now()}, nil
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		errMsg := fmt.Sprintf("HTTP %d", resp.StatusCode)
+		return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
+	}
+
+	const maxSize = 10 << 20 // 10MB
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSize+1))
+	if err != nil {
+		return err.Error(), Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: err.Error(), Timestamp: time.Now()}, nil
+	}
+	if len(body) > maxSize {
+		errMsg := "media file too large (max 10MB)"
+		return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
+	}
+
+	mimeType := resp.Header.Get("Content-Type")
+	if idx := strings.Index(mimeType, ";"); idx > 0 {
+		mimeType = strings.TrimSpace(mimeType[:idx])
+	}
+	// 判断是否为支持的媒体类型
+	isImage := strings.HasPrefix(mimeType, "image/")
+	isVideo := strings.HasPrefix(mimeType, "video/")
+	if !isImage && !isVideo {
+		// 尝试根据扩展名
+		lower := strings.ToLower(urlStr)
+		switch {
+		case strings.Contains(lower, ".jpg") || strings.Contains(lower, ".jpeg") || strings.Contains(lower, ".png") ||
+			strings.Contains(lower, ".gif") || strings.Contains(lower, ".webp"):
+			isImage = true
+			if mimeType == "" {
+				mimeType = "image/png"
+			}
+		case strings.Contains(lower, ".mp4") || strings.Contains(lower, ".webm"):
+			isVideo = true
+			if mimeType == "" {
+				mimeType = "video/mp4"
+			}
+		}
+	}
+	if !isImage && !isVideo {
+		errMsg := "URL does not point to a supported image or video"
+		return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
+	}
+	if mimeType == "" {
+		mimeType = "image/png"
+	}
+
+	b64 := base64.StdEncoding.EncodeToString(body)
+	dataURL := fmt.Sprintf("data:%s;base64,%s", mimeType, b64)
+
+	step := Step{
+		Type:      "tool_result",
+		ToolName:  "fetch_media",
+		ToolID:    tc.ID,
+		Content:   "已获取媒体内容，请分析以下内容。",
+		Timestamp: time.Now(),
+	}
+	part := &llm.ContentPart{
+		Type:     "image_url",
+		ImageURL: dataURL,
+	}
+	return step.Content, step, part
+}
+
+// runPlanExecute 按 create_plan 拆分的步骤依次执行，每步以（思考 > 工具 > 总结）形式展示，最后合成最终回复
+func runPlanExecute(
+	ctx context.Context,
+	cfg *ChatConfig,
+	messages []llm.Message,
+	tools []llm.Tool,
+	steps []string,
+	mcpToolMap map[string]*MCPToolRef,
+	emitStep func(Step),
+	log logger.Logger,
+	monitorLLMCall func(msgs []llm.Message, callFn func() (*llm.Response, error)) (*llm.Response, error),
+	callWithRetry func(ctx context.Context, log logger.Logger, name string, fn func() (*llm.Response, error)) (*llm.Response, error),
+	monitorToolCall func(toolType, toolName, serverURL, agentID string, input map[string]interface{}, callFn func() (string, error)) (string, int64),
+	createPlanToolID string,
+	streamClient llm.StreamToolCapableClient,
+) (*ChatResult, error) {
+	toolClient, _ := cfg.LLMClient.(llm.ToolCapableClient)
+	if toolClient == nil || !toolClient.SupportsTools() {
+		return nil, fmt.Errorf("LLM 不支持工具调用，无法执行 plan")
+	}
+	if log != nil {
+		if streamClient != nil {
+			log.Info("[runPlanExecute] 使用流式 ChatWithToolsStream")
+		} else {
+			log.Info("[runPlanExecute] 使用非流式 ChatWithTools (streamClient=nil)")
+		}
+	}
+
+	doLLMCall := func(msgs []llm.Message, onFirstToken func(), streamedContent *strings.Builder) (*llm.Response, error) {
+		if streamClient != nil && cfg.OnStep != nil {
+			return monitorLLMCall(msgs, func() (*llm.Response, error) {
+				return callWithRetry(ctx, log, "ChatWithToolsStream", func() (*llm.Response, error) {
+					firstToken := true
+					if streamedContent != nil {
+						streamedContent.Reset()
+					}
+					resp, err := streamClient.ChatWithToolsStream(ctx, msgs, tools, &llm.Options{EnableThinking: cfg.EnableThinking}, &llm.StreamCallbacks{
+						OnToken: func(t string) {
+							if firstToken && onFirstToken != nil {
+								firstToken = false
+								onFirstToken()
+							}
+							if streamedContent != nil {
+								streamedContent.WriteString(t)
+							}
+							emitStep(Step{Type: "token", Content: t, Timestamp: time.Now()})
+						},
+						OnThinking: func(t string) { emitStep(Step{Type: "thinking", Content: t, Timestamp: time.Now()}) },
+					})
+					if err != nil {
+						return nil, err
+					}
+					// 流式客户端返回的 Message.Content 常为空，需用 OnToken 累积的内容回填
+					accLen := 0
+					if streamedContent != nil {
+						accLen = streamedContent.Len()
+						if resp.Message.Content == "" && accLen > 0 {
+							resp.Message.Content = streamedContent.String()
+						}
+					}
+					if log != nil {
+						log.Info("[runPlanExecute] 流式回调累积 len=%d resp.Content.len=%d", accLen, len(resp.Message.Content))
+					}
+					return resp, nil
+				})
+			})
+		}
+		// 非流式：不在此处调用 onFirstToken，由 caller 在 emit thinking 之后调用
+		return monitorLLMCall(msgs, func() (*llm.Response, error) {
+			return callWithRetry(ctx, log, "ChatWithTools", func() (*llm.Response, error) {
+				return toolClient.ChatWithTools(ctx, msgs, tools, &llm.Options{EnableThinking: cfg.EnableThinking})
+			})
+		})
+	}
+
+	// streamedContent 用于流式场景：OnToken 累积内容，流式客户端返回的 resp.Message.Content 常为空
+	var streamedContent strings.Builder
+
+	var prevResults, lastStepConclusion string
+	for i, stepDesc := range steps {
+		sep := ""
+		if i > 0 {
+			sep = "\n\n"
+		}
+		stepHeader := fmt.Sprintf("%s**步骤 %d/%d**\n\n", sep, i+1, len(steps))
+		emitStepHeader := func() { emitStep(Step{Type: "token", Content: stepHeader, Timestamp: time.Now()}) }
+
+		stepPrompt := fmt.Sprintf("请执行步骤 %d/%d: %s", i+1, len(steps), strings.TrimSpace(stepDesc))
+		if prevResults != "" {
+			stepPrompt += "\n\n之前的步骤结果:\n" + prevResults
+		}
+
+		stepMsgs := make([]llm.Message, 0, len(messages)+4)
+		stepMsgs = append(stepMsgs, messages...)
+		// API 要求：assistant(tool_calls) 后必须紧跟 tool 响应。messages 末尾是 assistant(create_plan)，补上 tool 消息
+		if len(stepMsgs) > 0 {
+			last := &stepMsgs[len(stepMsgs)-1]
+			if last.Role == "assistant" && len(last.ToolCalls) > 0 {
+				for _, tc := range last.ToolCalls {
+					if tc.Name == "create_plan" {
+						stepMsgs = append(stepMsgs, llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Name, Content: "计划已接收，开始按步骤执行。"})
+						break
+					}
+				}
+			}
+		}
+		stepMsgs = append(stepMsgs, llm.Message{Role: "user", Content: stepPrompt})
+
+		// 内层循环：执行该步骤直至得到文本结论（可能经历多轮 tool calls）
+		maxStepIter := 10
+		var stepConclusion string
+		for iter := 0; iter < maxStepIter; iter++ {
+			if log != nil {
+				log.Info("Plan step %d iteration %d", i+1, iter+1)
+			}
+			resp, err := doLLMCall(stepMsgs, emitStepHeader, &streamedContent)
+			if err != nil {
+				return nil, fmt.Errorf("步骤 %d 执行失败: %w", i+1, err)
+			}
+			if log != nil {
+				contentLen := len(resp.Message.Content)
+				contentPreview := resp.Message.Content
+				if len(contentPreview) > 120 {
+					contentPreview = contentPreview[:120] + "..."
+				}
+				log.Info("[runPlanExecute] 步骤 %d iter %d: toolCalls=%d contentLen=%d content=%q thinkingLen=%d",
+					i+1, iter+1, len(resp.ToolCalls), contentLen, contentPreview, len(resp.ThinkingProcess))
+			}
+			if resp.ThinkingProcess != "" {
+				emitStep(Step{Type: "thinking", Content: strings.TrimSpace(resp.ThinkingProcess), Timestamp: time.Now()})
+			}
+			if len(resp.ToolCalls) == 0 {
+				stepConclusion = strings.TrimSpace(resp.Message.Content)
+				// 流式返回空内容时，用非流式兜底重试一次（部分 API 如 DashScope 兼容模式流式结构与预期不符）
+				if stepConclusion == "" && streamClient != nil && cfg.OnStep != nil {
+					if log != nil {
+						log.Warn("[runPlanExecute] 步骤 %d 流式返回空内容，用非流式兜底", i+1)
+					}
+					fallbackResp, fallbackErr := monitorLLMCall(stepMsgs, func() (*llm.Response, error) {
+						return callWithRetry(ctx, log, "ChatWithTools(fallback)", func() (*llm.Response, error) {
+							return toolClient.ChatWithTools(ctx, stepMsgs, tools, &llm.Options{EnableThinking: cfg.EnableThinking})
+						})
+					})
+					if fallbackErr == nil && strings.TrimSpace(fallbackResp.Message.Content) != "" {
+						stepConclusion = strings.TrimSpace(fallbackResp.Message.Content)
+						emitStepHeader()
+						emitStep(Step{Type: "token", Content: stepConclusion, Timestamp: time.Now()})
+					}
+				}
+				if log != nil && stepConclusion == "" {
+					log.Warn("[runPlanExecute] 步骤 %d: resp.Message.Content 为空，len(Content)=%d raw=%q",
+						i+1, len(resp.Message.Content), resp.Message.Content)
+				}
+				if streamClient == nil && cfg.OnStep != nil {
+					// 非流式：思考已 emit，在内容前补发步骤头并 emit 内容
+					emitStepHeader()
+					if stepConclusion != "" {
+						emitStep(Step{Type: "token", Content: stepConclusion, Timestamp: time.Now()})
+					}
+				}
+				break
+			}
+			stepMsgs = append(stepMsgs, llm.Message{Role: "assistant", Content: resp.Message.Content, ToolCalls: resp.ToolCalls})
+			var fetchedMediaParts []llm.ContentPart
+			for _, tc := range resp.ToolCalls {
+				var toolResult string
+				if tc.Name == "create_plan" {
+					toolResult = "当前处于步骤执行模式，请直接完成本步骤任务"
+				} else if tc.Name == "fetch_media" {
+					proxyURL := cfg.FetchMediaProxyURL
+					if proxyURL == "" && cfg.LLMConfigInfo != nil {
+						proxyURL = cfg.LLMConfigInfo.ProxyURL
+					}
+					tr, s, part := executeFetchMediaTool(ctx, tc, proxyURL)
+					toolResult, _ = tr, s
+					emitStep(s)
+					if part != nil {
+						fetchedMediaParts = append(fetchedMediaParts, *part)
+					}
+				} else if tc.Name == "call_agent" {
+					var args callAgentToolArgs
+					agentName := tc.Name
+					targetAgentID := ""
+					if tc.ParseArguments(&args) == nil {
+						targetAgentID = strings.TrimSpace(args.AgentID)
+						if args.AgentName != "" {
+							agentName = args.AgentName
+						} else if targetAgentID != "" {
+							agentName = resolveAgentNameByID(targetAgentID, cfg.CallableAgents)
+						}
+					}
+					emitStep(Step{Type: "tool_call", ToolName: agentName, ToolID: tc.ID, Arguments: tc.Arguments, Timestamp: time.Now()})
+					var inputMap map[string]interface{}
+					json.Unmarshal([]byte(tc.Arguments), &inputMap)
+					toolResult, _ = monitorToolCall("a2a", agentName, "", targetAgentID, inputMap, func() (string, error) {
+						r, s := executeCallAgentTool(ctx, tc, cfg.CallableAgents, cfg.CallAgentFn)
+						emitStep(s)
+						if s.Type == "tool_error" {
+							return r, fmt.Errorf("%s", s.Error)
+						}
+						return r, nil
+					})
+				} else if ref, ok := mcpToolMap[tc.Name]; ok {
+					displayName := ref.ToolName
+					if ref.ServerName != "" {
+						displayName = ref.ServerName + "/" + ref.ToolName
+					}
+					emitStep(Step{Type: "tool_call", ToolName: displayName, MCPServerID: ref.ServerID, ToolID: tc.ID, Arguments: tc.Arguments, Timestamp: time.Now()})
+					var inputMap map[string]interface{}
+					json.Unmarshal([]byte(tc.Arguments), &inputMap)
+					toolResult, _ = monitorToolCall("mcp", ref.ToolName, ref.ServerURL, "", inputMap, func() (string, error) {
+						r, s := executeMCPTool(ctx, tc, ref, cfg.CallMCPToolFn)
+						emitStep(s)
+						if s.Type == "tool_error" {
+							return r, fmt.Errorf("%s", s.Error)
+						}
+						return r, nil
+					})
+				} else {
+					toolResult = fmt.Sprintf("unsupported tool: %s", tc.Name)
+					emitStep(Step{Type: "tool_error", ToolName: tc.Name, ToolID: tc.ID, Error: toolResult, Timestamp: time.Now()})
+				}
+				stepMsgs = append(stepMsgs, llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Name, Content: toolResult})
+			}
+			if len(fetchedMediaParts) > 0 {
+				parts := make([]llm.ContentPart, 0, 1+len(fetchedMediaParts))
+				parts = append(parts, llm.ContentPart{Type: "text", Text: "已从链接获取以下媒体内容，请分析。"})
+				parts = append(parts, fetchedMediaParts...)
+				stepMsgs = append(stepMsgs, llm.Message{Role: "user", Content: "", ContentParts: parts})
+			}
+		}
+
+		if stepConclusion == "" {
+			if log != nil {
+				log.Warn("[runPlanExecute] 步骤 %d 结论为空，使用占位符 (无文本输出)", i+1)
+			}
+			stepConclusion = "(无文本输出)"
+		}
+		lastStepConclusion = stepConclusion
+		prevResults += fmt.Sprintf("\n步骤 %d: %s", i+1, stepConclusion)
+		// 不向用户展示步骤结果，仅内部累积供下一步使用
+	}
+
+	// 不再单独合成：直接以最后一步的输出为最终结果，避免拼接 prevResults 再喂给 LLM 导致重复
+	finalContent := lastStepConclusion
+	if finalContent == "" {
+		finalContent = prevResults
+	}
+	if log != nil {
+		log.Info("[runPlanExecute] 完成: lastStepConclusion.len=%d prevResults.len=%d finalContent.len=%d",
+			len(lastStepConclusion), len(prevResults), len(finalContent))
+	}
+	// 最后一步的内容已通过 OnToken 流式展示，此处仅用于 ChatResult 返回值及历史记录，不重复 emit
+
+	// 标记 create_plan 完成，避免前端一直显示「执行中」
+	emitStep(Step{Type: "tool_result", ToolName: "create_plan", ToolID: createPlanToolID, Content: fmt.Sprintf("已按计划执行 %d 个步骤完成", len(steps)), Timestamp: time.Now()})
+
+	return &ChatResult{Response: finalContent, Steps: nil}, nil
+}
+
+// countMediaParts 统计 ContentParts 中的图片和视频数量（用于日志）
+func countMediaParts(parts []llm.ContentPart) (images, videos int) {
+	for _, p := range parts {
+		if p.Type != "image_url" || p.ImageURL == "" {
+			continue
+		}
+		if strings.HasPrefix(p.ImageURL, "data:video/") {
+			videos++
+		} else if strings.HasPrefix(p.ImageURL, "data:image/") {
+			images++
+		} else if strings.HasPrefix(p.ImageURL, "http") {
+			// 未拉取的 URL 无法精确判断，按图片计
+			images++
+		}
+	}
+	return images, videos
+}
+
+// buildAllTools 构建完整的 LLM 工具列表（call_agent + fetch_media + MCP 工具）
 // 返回工具列表和 MCP 工具名 → MCPToolRef 的映射
-func buildAllTools(callableAgents []CallableAgent, mcpTools []MCPToolRef) ([]llm.Tool, map[string]*MCPToolRef) {
+func buildAllTools(callableAgents []CallableAgent, mcpTools []MCPToolRef, visionSupported bool) ([]llm.Tool, map[string]*MCPToolRef) {
 	tools := []llm.Tool{}
 	mcpToolMap := map[string]*MCPToolRef{}
 	usedNames := map[string]bool{}
@@ -765,7 +1525,17 @@ func buildAllTools(callableAgents []CallableAgent, mcpTools []MCPToolRef) ([]llm
 		usedNames["call_agent"] = true
 	}
 
-	// 2. 添加 MCP 工具
+	// 2. create_plan：模型可调用以拆分多步任务，系统将按步骤依次执行并反馈每步结果
+	tools = append(tools, buildCreatePlanTool())
+	usedNames["create_plan"] = true
+
+	// 3. 若模型支持 vision，添加 fetch_media 内置工具（LLM 可主动拉取图片/视频链接并分析）
+	if visionSupported {
+		tools = append(tools, buildFetchMediaTool())
+		usedNames["fetch_media"] = true
+	}
+
+	// 4. 添加 MCP 工具
 	for i := range mcpTools {
 		ref := &mcpTools[i]
 		name := ref.LLMToolName
@@ -844,7 +1614,8 @@ func resolveAgentNameByID(id string, agents []CallableAgent) string {
 
 // BuildEnhancedSystemPrompt 构建包含可调用 Agent / MCP 工具信息的 System Prompt
 // supportsTools 为 true 时，不写 JSON 调用格式（由 tool calling 处理）
-func BuildEnhancedSystemPrompt(basePrompt string, callableAgents []CallableAgent, mcpTools []MCPToolRef, supportsTools bool) string {
+// visionSupported 为 true 时，注入 fetch_media 使用指引，让模型主动拉取并分析图片/视频链接
+func BuildEnhancedSystemPrompt(basePrompt string, callableAgents []CallableAgent, mcpTools []MCPToolRef, supportsTools bool, visionSupported bool) string {
 	if basePrompt == "" {
 		basePrompt = "You are a helpful assistant."
 	}
@@ -866,12 +1637,22 @@ func BuildEnhancedSystemPrompt(basePrompt string, callableAgents []CallableAgent
 		toolListStr += fmt.Sprintf("- **%s**\n", displayName)
 	}
 
-	if agentListStr == "" && toolListStr == "" {
+	if agentListStr == "" && toolListStr == "" && !visionSupported {
 		return basePrompt
 	}
 
 	if supportsTools {
 		// 模型支持 function calling，提供可调用资源列表
+		fetchMediaBlock := ""
+		fetchMediaLine := ""
+		if visionSupported {
+			fetchMediaBlock = `
+### 图片/视频分析（fetch_media 工具）
+
+当用户消息中包含图片或视频的 URL 链接时，你可通过 fetch_media 工具拉取媒体内容后分析。由你自行判断是否需要查看、以及要看哪些内容，非必要可先不拉取。
+`
+			fetchMediaLine = "当用户分享图片/视频链接且需分析其内容时，可调用 fetch_media 获取后再回答。\n"
+		}
 		return fmt.Sprintf(`%s
 
 ## 可调用资源
@@ -880,13 +1661,15 @@ func BuildEnhancedSystemPrompt(basePrompt string, callableAgents []CallableAgent
 
 %s
 %s
+%s
 当你需要某个 Agent 协助时，请使用 call_agent 工具，传入对应的 agent_id 和消息。
 当你需要生成文件或执行外部能力时，请优先使用已提供的 MCP 工具。
-当用户询问你能调用哪些 Agent 时，请直接列出上面的 Agent 信息。
+%s当用户询问你能调用哪些 Agent 时，请直接列出上面的 Agent 信息。
 当用户询问你能调用哪些 MCP 工具时，请直接列出上面的 MCP 工具信息。
 不要自己编造 JSON 格式来调用 Agent，必须使用 call_agent 工具。
 不要声称“无法调用工具”或“没有 MCP”，如果上面存在可调用工具，请按列表如实回答。
-`, basePrompt, sectionOrFallback("## 可调用的 Agent", agentListStr, "（无）"), sectionOrFallback("## 可调用的 MCP 工具", toolListStr, "（无）"))
+若用户给出多步骤任务且希望看到每步进展，可调用 create_plan 工具拆分步骤，系统将按步骤依次执行并反馈每步结果。
+`, basePrompt, sectionOrFallback("## 可调用的 Agent", agentListStr, "（无）"), sectionOrFallback("## 可调用的 MCP 工具", toolListStr, "（无）"), fetchMediaBlock, fetchMediaLine)
 	}
 
 	// 模型不支持 function calling，用 JSON 文本格式引导
@@ -931,6 +1714,78 @@ func sectionOrFallback(title, content, fallback string) string {
 		return fmt.Sprintf("%s\n\n%s\n", title, fallback)
 	}
 	return fmt.Sprintf("%s\n\n%s", title, content)
+}
+
+// BuildPromptRenderRequestMessage 构建发给渲染子 Agent 的请求消息
+func BuildPromptRenderRequestMessage(systemPrompt string, promptParams []PromptParam, userMessage string, history []llm.Message) string {
+	paramsJSON, _ := json.Marshal(promptParams)
+	historyJSON, _ := json.Marshal(history)
+	return fmt.Sprintf(`你是“提示词渲染子Agent”。
+你的职责：根据输入上下文完成参数补全并返回渲染结果；必要时指出缺失参数并给出追问内容。
+
+输出必须为 JSON（不要输出其他文本），格式：
+{
+  "status": "completed | missing_params | failed",
+  "rendered_system_prompt": "string",
+  "missing_params": [{"key":"source:path","source":"user|mcp|session|agent","path":"..."}],
+  "ask_message": "当 status=missing_params 时给用户的追问",
+  "error": "当 status=failed 时的错误说明",
+  "debug_steps": []
+}
+
+规则：
+1) 当信息充足时，返回 status=completed，并给出 rendered_system_prompt；
+2) 当仍缺参数时，返回 status=missing_params，并尽量给出最小追问 ask_message；
+3) 不要编造参数值；
+4) 你可以自行调用工具获取参数（若工具可用）。
+
+输入：
+system_prompt:
+%s
+
+prompt_params:
+%s
+
+user_message:
+%s
+
+history:
+%s
+`, systemPrompt, string(paramsJSON), userMessage, string(historyJSON))
+}
+
+// ParsePromptRenderResult 解析渲染子 Agent 响应
+func ParsePromptRenderResult(output string) (*PromptRenderResult, error) {
+	var result PromptRenderResult
+	if err := json.Unmarshal([]byte(output), &result); err == nil {
+		normalizePromptRenderResult(&result)
+		return &result, nil
+	}
+	jsonStr := ExtractJSONFromMarkdown(output)
+	if strings.TrimSpace(jsonStr) == "" {
+		return nil, fmt.Errorf("render response is not valid JSON")
+	}
+	if err := json.Unmarshal([]byte(jsonStr), &result); err != nil {
+		return nil, fmt.Errorf("invalid render JSON: %w", err)
+	}
+	normalizePromptRenderResult(&result)
+	return &result, nil
+}
+
+func normalizePromptRenderResult(r *PromptRenderResult) {
+	if r == nil {
+		return
+	}
+	r.Status = strings.TrimSpace(strings.ToLower(r.Status))
+	r.RenderedSystemPrompt = strings.TrimSpace(r.RenderedSystemPrompt)
+	r.AskMessage = strings.TrimSpace(r.AskMessage)
+	r.Error = strings.TrimSpace(r.Error)
+	if r.MissingParams == nil {
+		r.MissingParams = []map[string]interface{}{}
+	}
+	if r.DebugSteps == nil {
+		r.DebugSteps = []map[string]interface{}{}
+	}
 }
 
 // ========== JSON 解析 ==========
@@ -1083,11 +1938,74 @@ func CallableAgentsFromMaps(maps []map[string]interface{}) []CallableAgent {
 	return agents
 }
 
+// ParsePromptParamsFromConfig 从 config map 解析 prompt_params
+func ParsePromptParamsFromConfig(config map[string]interface{}) []PromptParam {
+	params := []PromptParam{}
+	if config == nil {
+		return params
+	}
+	rawParams, ok := config["prompt_params"].([]interface{})
+	if !ok {
+		return params
+	}
+	for _, rp := range rawParams {
+		pm, ok := rp.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		params = append(params, normalizePromptParam(PromptParam{
+			Key:         getStringFromMap(pm, "key"),
+			Source:      getStringFromMap(pm, "source"),
+			Path:        getStringFromMap(pm, "path"),
+			Required:    getBoolFromMap(pm, "required"),
+			Default:     getStringFromMap(pm, "default"),
+			Value:       getStringFromMap(pm, "value"),
+			MCPServerID: getStringFromMap(pm, "mcp_server_id"),
+			ToolName:    getStringFromMap(pm, "tool_name"),
+			MCPArgs:     getMapFromMap(pm, "mcp_args"),
+		}))
+	}
+	return params
+}
+
+// PromptParamsFromMaps 从 []map[string]interface{} 转换为 []PromptParam
+func PromptParamsFromMaps(maps []map[string]interface{}) []PromptParam {
+	params := make([]PromptParam, 0, len(maps))
+	for _, pm := range maps {
+		params = append(params, normalizePromptParam(PromptParam{
+			Key:         getStringFromMap(pm, "key"),
+			Source:      getStringFromMap(pm, "source"),
+			Path:        getStringFromMap(pm, "path"),
+			Required:    getBoolFromMap(pm, "required"),
+			Default:     getStringFromMap(pm, "default"),
+			Value:       getStringFromMap(pm, "value"),
+			MCPServerID: getStringFromMap(pm, "mcp_server_id"),
+			ToolName:    getStringFromMap(pm, "tool_name"),
+			MCPArgs:     getMapFromMap(pm, "mcp_args"),
+		}))
+	}
+	return params
+}
+
 func getStringFromMap(m map[string]interface{}, key string) string {
 	if v, ok := m[key].(string); ok {
 		return v
 	}
 	return ""
+}
+
+func getBoolFromMap(m map[string]interface{}, key string) bool {
+	if v, ok := m[key].(bool); ok {
+		return v
+	}
+	return false
+}
+
+func getMapFromMap(m map[string]interface{}, key string) map[string]interface{} {
+	if v, ok := m[key].(map[string]interface{}); ok && v != nil {
+		return v
+	}
+	return map[string]interface{}{}
 }
 
 // ========== LLM 调用重试和日志 ==========

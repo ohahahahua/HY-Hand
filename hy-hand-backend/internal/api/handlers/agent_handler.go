@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
+	sdka2a "github.com/a2aproject/a2a-go/a2a"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	sdka2a "github.com/a2aproject/a2a-go/a2a"
 	"github.com/hy-hand/backend/internal/a2a"
 	"github.com/hy-hand/backend/internal/agent"
 	"github.com/hy-hand/backend/internal/chat"
@@ -244,6 +244,11 @@ type MCPServerBootstrapInfo struct {
 	Tools []MCPToolBootstrapInfo `json:"tools"`
 }
 
+type mcpBindingToolPolicies struct {
+	RenderTools map[string]bool
+	LLMTools    map[string]bool
+}
+
 // MCPToolBootstrapInfo MCP 工具信息（从 MCP Server config 中提取）
 type MCPToolBootstrapInfo struct {
 	Name        string                 `json:"name"`
@@ -308,6 +313,10 @@ func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
 
 	// 获取 Agent 绑定的 MCP Server 及其工具列表
 	if h.mcpService != nil {
+		bindings, _ := h.mcpService.GetBindings(id)
+		policyMap := buildBindingPolicyMap(bindings)
+		useRenderTools := agentModel.SystemType == models.SystemAgentTypePromptRenderer
+
 		mcpServers, err := h.mcpService.GetAgentMCPServers(id)
 		if err == nil && len(mcpServers) > 0 {
 			var mcpInfos []MCPServerBootstrapInfo
@@ -326,7 +335,8 @@ func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
 						toolsJSON, _ := json.Marshal(toolsRaw)
 						var tools []MCPToolBootstrapInfo
 						if json.Unmarshal(toolsJSON, &tools) == nil {
-							info.Tools = tools
+							policies := policyMap[srv.ID]
+							info.Tools = filterBootstrapToolsByPolicies(tools, policies, useRenderTools)
 						}
 					}
 				}
@@ -339,10 +349,20 @@ func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": response})
 }
 
-// HistoryMessage 前端传递的对话历史消息
+// HistoryMessage 前端传递的对话历史消息（支持 OpenAI 格式：user / assistant+tool_calls / tool）
 type HistoryMessage struct {
-	Role    string `json:"role"` // "user" 或 "assistant"
-	Content string `json:"content"`
+	Role        string           `json:"role"`                   // "user", "assistant", "tool"
+	Content     string           `json:"content,omitempty"`      // 文本内容
+	ContentParts []llm.ContentPart `json:"content_parts,omitempty"` // user 多模态（图片等）
+	ToolCalls   []llm.ToolCall   `json:"tool_calls,omitempty"`   // assistant 的工具调用
+	ToolCallID  string           `json:"tool_call_id,omitempty"` // tool 消息对应 call id
+	Name        string           `json:"name,omitempty"`         // tool 消息的工具名
+}
+
+// ChatAttachment 聊天附件（图片，用于 vision）
+type ChatAttachment struct {
+	Data     string `json:"data"`      // base64 编码
+	MimeType string `json:"mime_type"` // image/png, image/jpeg
 }
 
 // TestChatRequest 测试对话请求
@@ -353,9 +373,12 @@ type TestChatRequest struct {
 	SystemPrompt   string                   `json:"system_prompt"`
 	History        []HistoryMessage         `json:"history"`         // 多轮对话历史
 	CallableAgents []map[string]interface{} `json:"callable_agents"` // 可调用的 Agent 列表
+	PromptParams   []map[string]interface{} `json:"prompt_params"`   // 提示词参数配置（可选）
 	Stream         *bool                    `json:"stream"`          // 是否使用 SSE 流式输出，默认 true
-	MaxIterations  int                      `json:"max_iterations"`  // 最大迭代次数，0 使用默认值
+	MaxIterations  int                      `json:"max_iterations"`   // 最大迭代次数，0 使用默认值
 	EnableThinking *bool                    `json:"enable_thinking"` // 是否开启深度思考（nil=模型默认, true=开启, false=关闭）
+	UseVision      bool                     `json:"use_vision"`       // 是否使用视觉能力（需模型支持）
+	Attachments    []ChatAttachment          `json:"attachments"`      // 图片附件（base64），use_vision 时生效
 }
 
 // TestChat 测试对话（不需要启动 Agent）
@@ -377,8 +400,10 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 		return
 	}
 
-	// 获取 LLM 配置详情（用于日志打印）
+	// 获取 LLM 配置详情（用于日志打印）及 vision 能力（用于 fetch_media 工具）
 	var llmConfigInfo *chat.LLMConfigInfo
+	var visionSupported bool
+	var fetchMediaProxyURL string
 	if llmCfg, cfgErr := h.llmService.GetConfig(req.LLMConfigID); cfgErr == nil {
 		llmConfigInfo = &chat.LLMConfigInfo{
 			Provider: llmCfg.Provider,
@@ -386,36 +411,77 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 			BaseURL:  llmCfg.BaseURL,
 			ProxyURL: llmCfg.ProxyURL,
 		}
+		caps := capabilities.GetCapabilitiesByModel(llmCfg.Provider, llmCfg.Model)
+		for _, cap := range caps {
+			if cap != nil && cap.ID == "vision" {
+				visionSupported = true
+				fetchMediaProxyURL = llmCfg.ProxyURL
+				break
+			}
+		}
 	}
 
-	// 转换多轮对话历史
+	// 转换多轮对话历史（保留 tool 消息与 tool_calls，符合 OpenAI 规范）
 	var history []llm.Message
 	for _, msg := range req.History {
-		if msg.Role == "user" || msg.Role == "assistant" {
-			history = append(history, llm.Message{
-				Role:    msg.Role,
-				Content: msg.Content,
-			})
+		m := llm.Message{Role: msg.Role, Content: msg.Content}
+		if len(msg.ContentParts) > 0 {
+			m.ContentParts = msg.ContentParts
 		}
+		if msg.Role == "assistant" && len(msg.ToolCalls) > 0 {
+			m.ToolCalls = msg.ToolCalls
+		}
+		if msg.Role == "tool" {
+			m.ToolCallID = msg.ToolCallID
+			m.Name = msg.Name
+		}
+		history = append(history, m)
 	}
 
 	// 构建 CallAgentFn 闭包：捕获 SessionID，从 session metadata 获取回调 URL 注入 PushConfig
 	callAgentFn := h.buildCallAgentFn(req.SessionID)
 
 	// 构建统一配置
+	promptParams := chat.PromptParamsFromMaps(req.PromptParams)
+	if len(promptParams) == 0 {
+		if ag, getErr := h.agentService.GetAgent(agentID); getErr == nil && ag != nil {
+			promptParams = chat.ParsePromptParamsFromConfig(ag.Config)
+		}
+	}
 	cfg := &chat.ChatConfig{
-		LLMClient:         llmClient,
-		LLMConfigInfo:     llmConfigInfo,
-		SystemPrompt:      req.SystemPrompt,
-		History:           history,
-		CallableAgents:    chat.CallableAgentsFromMaps(req.CallableAgents),
-		CallAgentFn:       callAgentFn,
-		Logger:            h.logger,
-		MaxIterations:     req.MaxIterations,
-		MonitoringService: h.monitoringService,
-		AgentID:           agentID,
-		SessionID:         req.SessionID,
-		EnableThinking:    req.EnableThinking,
+		LLMClient:           llmClient,
+		LLMConfigInfo:       llmConfigInfo,
+		SystemPrompt:        req.SystemPrompt,
+		History:             history,
+		CallableAgents:      chat.CallableAgentsFromMaps(req.CallableAgents),
+		PromptParams:        promptParams,
+		CallAgentFn:         callAgentFn,
+		Logger:              h.logger,
+		MaxIterations:       req.MaxIterations,
+		MonitoringService:   h.monitoringService,
+		AgentID:             agentID,
+		SessionID:           req.SessionID,
+		EnableThinking:      req.EnableThinking,
+		VisionSupported:     visionSupported && req.UseVision, // use_vision=false 时按「仅文本」：不加 fetch_media、不注入 vision 提示词
+		FetchMediaProxyURL:  fetchMediaProxyURL,
+	}
+
+	// 视觉附件：use_vision 且有 attachments 时注入
+	if req.UseVision && len(req.Attachments) > 0 {
+		cfg.UserAttachments = make([]llm.ContentPart, 0, len(req.Attachments))
+		for _, a := range req.Attachments {
+			if a.Data == "" {
+				continue
+			}
+			mime := a.MimeType
+			if mime == "" {
+				mime = "image/png"
+			}
+			cfg.UserAttachments = append(cfg.UserAttachments, llm.ContentPart{
+				Type:     "image_url",
+				ImageURL: fmt.Sprintf("data:%s;base64,%s", mime, a.Data),
+			})
+		}
 	}
 
 	// 加载 Agent 绑定的 MCP Server 及其工具
@@ -438,6 +504,73 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 
 	// 默认流式，只有明确传 stream=false 才走非流式
 	useStream := req.Stream == nil || *req.Stream
+	renderResult, renderErr := h.preRenderSystemPrompt(c.Request.Context(), agentID, callAgentFn, req.SystemPrompt, promptParams, req.Message, history)
+	if renderErr != nil {
+		if useStream {
+			c.Header("Content-Type", "text/event-stream")
+			c.Header("Cache-Control", "no-cache")
+			c.Header("Connection", "keep-alive")
+			c.Header("X-Accel-Buffering", "no")
+			fmt.Fprintf(c.Writer, "event: error\n")
+			payload, _ := json.Marshal(gin.H{"error": renderErr.Error()})
+			fmt.Fprintf(c.Writer, "data: %s\n\n", string(payload))
+			fmt.Fprintf(c.Writer, "event: done\ndata: {}\n\n")
+			c.Writer.Flush()
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": renderErr.Error()})
+		return
+	}
+	if renderResult != nil {
+		if renderResult.RenderedSystemPrompt != "" {
+			cfg.SystemPrompt = renderResult.RenderedSystemPrompt
+		}
+		if renderResult.Status == "missing_params" || renderResult.Status == "failed" {
+			message := renderResult.AskMessage
+			if message == "" {
+				if renderResult.Status == "failed" {
+					message = "参数渲染失败，请稍后重试。"
+				} else {
+					message = "请先补充必要参数后再继续。"
+				}
+			}
+			if useStream {
+				c.Header("Content-Type", "text/event-stream")
+				c.Header("Cache-Control", "no-cache")
+				c.Header("Connection", "keep-alive")
+				c.Header("X-Accel-Buffering", "no")
+				missingPayload, _ := json.Marshal(gin.H{
+					"type":    "missing_params",
+					"status":  renderResult.Status,
+					"content": message,
+					"data":    renderResult,
+				})
+				fmt.Fprintf(c.Writer, "event: missing_params\n")
+				fmt.Fprintf(c.Writer, "data: %s\n\n", string(missingPayload))
+				finalPayload, _ := json.Marshal(gin.H{"message": message})
+				fmt.Fprintf(c.Writer, "event: final\n")
+				fmt.Fprintf(c.Writer, "data: %s\n\n", string(finalPayload))
+				fmt.Fprintf(c.Writer, "event: done\ndata: {}\n\n")
+				c.Writer.Flush()
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"message": message,
+				"steps": []chat.Step{
+					{
+						Type:    "missing_params",
+						Content: message,
+						Metadata: map[string]interface{}{
+							"status": renderResult.Status,
+							"data":   renderResult,
+						},
+						Timestamp: time.Now(),
+					},
+				},
+			})
+			return
+		}
+	}
 	if useStream {
 		// SSE 流式响应
 		c.Header("Content-Type", "text/event-stream")
@@ -460,6 +593,62 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 	})
 }
 
+func (h *AgentHandler) preRenderSystemPrompt(
+	ctx context.Context,
+	currentAgentID string,
+	callAgentFn chat.CallAgentFunc,
+	systemPrompt string,
+	promptParams []chat.PromptParam,
+	userMessage string,
+	history []llm.Message,
+) (*chat.PromptRenderResult, error) {
+	if strings.TrimSpace(currentAgentID) == models.SystemAgentIDPromptRenderer {
+		return &chat.PromptRenderResult{
+			Status:               "completed",
+			RenderedSystemPrompt: systemPrompt,
+		}, nil
+	}
+	if len(promptParams) == 0 {
+		return &chat.PromptRenderResult{
+			Status:               "completed",
+			RenderedSystemPrompt: systemPrompt,
+		}, nil
+	}
+	if strings.TrimSpace(systemPrompt) == "" {
+		return &chat.PromptRenderResult{
+			Status:               "completed",
+			RenderedSystemPrompt: systemPrompt,
+		}, nil
+	}
+	// 避免渲染子Agent自调用导致递归
+	if len(promptParams) > 0 && strings.Contains(strings.ToLower(systemPrompt), "提示词渲染子agent") && strings.Contains(strings.ToLower(systemPrompt), "status") {
+		return &chat.PromptRenderResult{
+			Status:               "completed",
+			RenderedSystemPrompt: systemPrompt,
+		}, nil
+	}
+	if callAgentFn == nil {
+		return nil, fmt.Errorf("render call function is not configured")
+	}
+	request := chat.BuildPromptRenderRequestMessage(systemPrompt, promptParams, userMessage, history)
+	output, err := callAgentFn(ctx, models.SystemAgentIDPromptRenderer, request)
+	if err != nil {
+		return nil, fmt.Errorf("prompt renderer call failed: %w", err)
+	}
+	result, err := chat.ParsePromptRenderResult(output)
+	if err != nil {
+		return nil, fmt.Errorf("invalid prompt render response: %w", err)
+	}
+	if result.Status == "" {
+		result.Status = "failed"
+	}
+	if result.Status == "completed" && strings.TrimSpace(result.RenderedSystemPrompt) == "" {
+		result.Status = "failed"
+		result.Error = "rendered_system_prompt is empty"
+	}
+	return result, nil
+}
+
 // loadMCPToolsForAgent 加载 Agent 绑定的 MCP Server 工具列表
 // 对每个绑定的 MCP Server 实时调用 initialize + tools/list 获取最新工具
 // 返回工具引用列表和客户端映射（供后续 tools/call 使用）
@@ -468,6 +657,9 @@ func (h *AgentHandler) loadMCPToolsForAgent(agentID string) ([]chat.MCPToolRef, 
 		return nil, nil
 	}
 
+	bindings, _ := h.mcpService.GetBindings(agentID)
+	policyMap := buildBindingPolicyMap(bindings)
+
 	servers, err := h.mcpService.GetAgentMCPServers(agentID)
 	if err != nil || len(servers) == 0 {
 		return nil, nil
@@ -475,6 +667,10 @@ func (h *AgentHandler) loadMCPToolsForAgent(agentID string) ([]chat.MCPToolRef, 
 
 	var mcpTools []chat.MCPToolRef
 	mcpClients := make(map[string]*mcp.MCPClient)
+	useRenderTools := false
+	if ag, getErr := h.agentService.GetAgent(agentID); getErr == nil && ag != nil {
+		useRenderTools = ag.SystemType == models.SystemAgentTypePromptRenderer
+	}
 
 	for _, srv := range servers {
 		if !srv.Enabled || srv.URL == "" {
@@ -498,8 +694,17 @@ func (h *AgentHandler) loadMCPToolsForAgent(agentID string) ([]chat.MCPToolRef, 
 
 		mcpClients[srv.URL] = client
 
+		policies := policyMap[srv.ID]
 		for _, tool := range tools {
+			if useRenderTools {
+				if !allowToolForRender(tool.Name, policies) {
+					continue
+				}
+			} else if !allowToolForLLM(tool.Name, policies) {
+				continue
+			}
 			mcpTools = append(mcpTools, chat.MCPToolRef{
+				ServerID:    srv.ID,
 				ServerURL:   srv.URL,
 				ServerName:  srv.Name,
 				ToolName:    tool.Name,
@@ -513,6 +718,76 @@ func (h *AgentHandler) loadMCPToolsForAgent(agentID string) ([]chat.MCPToolRef, 
 	}
 
 	return mcpTools, mcpClients
+}
+
+func buildBindingPolicyMap(bindings []models.AgentMCPServerBinding) map[string]mcpBindingToolPolicies {
+	result := make(map[string]mcpBindingToolPolicies, len(bindings))
+	for _, b := range bindings {
+		result[b.MCPServerID] = parseBindingToolPolicies(b.Config)
+	}
+	return result
+}
+
+func parseBindingToolPolicies(cfg models.JSONB) mcpBindingToolPolicies {
+	p := mcpBindingToolPolicies{
+		RenderTools: map[string]bool{},
+		LLMTools:    map[string]bool{},
+	}
+	if cfg == nil {
+		return p
+	}
+
+	raw, ok := cfg["tool_policies"].(map[string]interface{})
+	if !ok {
+		return p
+	}
+
+	if renderList, ok := raw["render_tools"].([]interface{}); ok {
+		for _, t := range renderList {
+			if name, ok := t.(string); ok && strings.TrimSpace(name) != "" {
+				p.RenderTools[name] = true
+			}
+		}
+	}
+	if llmList, ok := raw["llm_tools"].([]interface{}); ok {
+		for _, t := range llmList {
+			if name, ok := t.(string); ok && strings.TrimSpace(name) != "" {
+				p.LLMTools[name] = true
+			}
+		}
+	}
+	return p
+}
+
+// LLM 白名单为空时，保持兼容：默认允许所有工具。
+func allowToolForLLM(toolName string, p mcpBindingToolPolicies) bool {
+	if len(p.LLMTools) == 0 {
+		return true
+	}
+	return p.LLMTools[toolName]
+}
+
+func allowToolForRender(toolName string, p mcpBindingToolPolicies) bool {
+	if len(p.RenderTools) == 0 {
+		return true
+	}
+	return p.RenderTools[toolName]
+}
+
+func filterBootstrapToolsByPolicies(tools []MCPToolBootstrapInfo, p mcpBindingToolPolicies, useRenderTools bool) []MCPToolBootstrapInfo {
+	if !useRenderTools && len(p.LLMTools) == 0 {
+		return tools
+	}
+	if useRenderTools && len(p.RenderTools) == 0 {
+		return tools
+	}
+	filtered := make([]MCPToolBootstrapInfo, 0, len(tools))
+	for _, t := range tools {
+		if (!useRenderTools && p.LLMTools[t.Name]) || (useRenderTools && p.RenderTools[t.Name]) {
+			filtered = append(filtered, t)
+		}
+	}
+	return filtered
 }
 
 // extractToolsFromConfig 从 MCP Server 的 Config JSONB 中提取缓存的工具列表
@@ -689,7 +964,7 @@ type ExtractedCapability struct {
 func (h *AgentHandler) GetSystemAgentStatus(c *gin.Context) {
 	systemType := c.Query("type")
 	if systemType == "" {
-		systemType = models.SystemAgentTypeCapabilityExtractor
+		systemType = models.SystemAgentTypePromptRenderer
 	}
 
 	// 查找系统 Agent
@@ -697,6 +972,8 @@ func (h *AgentHandler) GetSystemAgentStatus(c *gin.Context) {
 	switch systemType {
 	case models.SystemAgentTypeCapabilityExtractor:
 		systemAgentID = models.SystemAgentIDCapabilityExtractor
+	case models.SystemAgentTypePromptRenderer:
+		systemAgentID = models.SystemAgentIDPromptRenderer
 	default:
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Unknown system agent type"})
 		return
@@ -758,6 +1035,8 @@ func (h *AgentHandler) ResetSystemAgentConfig(c *gin.Context) {
 	switch req.SystemType {
 	case models.SystemAgentTypeCapabilityExtractor:
 		systemAgentID = models.SystemAgentIDCapabilityExtractor
+	case models.SystemAgentTypePromptRenderer:
+		systemAgentID = models.SystemAgentIDPromptRenderer
 	default:
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Unknown system agent type"})
 		return

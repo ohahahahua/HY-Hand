@@ -119,8 +119,11 @@ func initSystemAgents() error {
 		if result.Error != nil {
 			// 不存在，创建新的系统 Agent
 			systemType := ""
-			if agentID == models.SystemAgentIDCapabilityExtractor {
+			switch agentID {
+			case models.SystemAgentIDCapabilityExtractor:
 				systemType = models.SystemAgentTypeCapabilityExtractor
+			case models.SystemAgentIDPromptRenderer:
+				systemType = models.SystemAgentTypePromptRenderer
 			}
 
 			agent := &models.Agent{
@@ -140,8 +143,11 @@ func initSystemAgents() error {
 		} else {
 			// 已存在，确保 is_system 和 system_type 字段正确
 			systemType := ""
-			if agentID == models.SystemAgentIDCapabilityExtractor {
+			switch agentID {
+			case models.SystemAgentIDCapabilityExtractor:
 				systemType = models.SystemAgentTypeCapabilityExtractor
+			case models.SystemAgentIDPromptRenderer:
+				systemType = models.SystemAgentTypePromptRenderer
 			}
 
 			updates := map[string]interface{}{
@@ -179,6 +185,11 @@ func runCustomMigrations() error {
 			return fmt.Errorf("failed to drop type column: %w", err)
 		}
 		log.Println("Column 'type' dropped successfully")
+	}
+
+	// 将 mcp_servers 中空字符串 mcp_token 修正为 NULL，以配合 uniqueIndex 允许多条非 Push 记录共存
+	if DB.Migrator().HasTable(&models.MCPServer{}) {
+		DB.Exec("UPDATE mcp_servers SET mcp_token = NULL WHERE mcp_token = ''")
 	}
 
 	// 删除 mcp_servers 表中已废弃的 external_mcp_id 列及其索引

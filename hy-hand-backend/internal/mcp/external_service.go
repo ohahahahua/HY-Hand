@@ -35,10 +35,10 @@ func (s *Service) RegisterExternalMCP(url string, mcpToken string, versionToken 
 
 		// 已存在且 URL 未变化，直接返回（幂等）
 		if existing.URL == url {
-			return &existing, existing.MCPToken, false, nil
-		}
+		return &existing, *existing.MCPToken, false, nil
+	}
 
-		// URL 变化：按最新 URL 重新拉取并更新信息
+	// URL 变化：按最新 URL 重新拉取并更新信息
 		parsed, parseErr := ParseServerFromURL(url)
 		if parseErr != nil {
 			return nil, "", false, fmt.Errorf("无法从 MCP URL 拉取信息: %w", parseErr)
@@ -63,10 +63,10 @@ func (s *Service) RegisterExternalMCP(url string, mcpToken string, versionToken 
 		if reloadErr := s.db.First(&existing, "id = ?", existing.ID).Error; reloadErr != nil {
 			return nil, "", false, fmt.Errorf("读取更新后的 MCP Server 失败: %w", reloadErr)
 		}
-		return &existing, existing.MCPToken, false, nil
-	}
+	return &existing, *existing.MCPToken, false, nil
+}
 
-	// 首次注册（不带 mcp_token）
+// 首次注册（不带 mcp_token）
 	s.log.Info("正在从 MCP URL 拉取信息: %s", url)
 	parsed, err := ParseServerFromURL(url)
 	if err != nil {
@@ -93,7 +93,7 @@ func (s *Service) RegisterExternalMCP(url string, mcpToken string, versionToken 
 		Config:        config,
 		Enabled:       true,
 		Source:        models.MCPSourcePush,
-		MCPToken:      token,
+		MCPToken:      &token,
 		VersionToken:  versionToken,
 		LastHeartbeat: &now,
 		ToolsHash:     toolsHash,

@@ -127,14 +127,36 @@ func (c *OpenAIClient) StreamChat(ctx context.Context, messages []llm.Message, o
 	return nil, fmt.Errorf("streaming not implemented")
 }
 
+// buildOpenAIContent 构建 content 字段：纯文本或多模态数组
+func buildOpenAIContent(msg llm.Message) interface{} {
+	if len(msg.ContentParts) > 0 {
+		parts := make([]map[string]interface{}, 0, len(msg.ContentParts))
+		for _, p := range msg.ContentParts {
+			if p.Type == "text" && p.Text != "" {
+				parts = append(parts, map[string]interface{}{"type": "text", "text": p.Text})
+			} else if p.Type == "image_url" && p.ImageURL != "" {
+				parts = append(parts, map[string]interface{}{
+					"type": "image_url",
+					"image_url": map[string]string{"url": p.ImageURL},
+				})
+			}
+		}
+		if len(parts) > 0 {
+			return parts
+		}
+	}
+	return msg.Content
+}
+
 // ChatWithTools 带工具的聊天
 func (c *OpenAIClient) ChatWithTools(ctx context.Context, messages []llm.Message, tools []llm.Tool, options *llm.Options) (*llm.Response, error) {
-	// 转换消息格式（处理 tool 消息）
+	// 转换消息格式（处理 tool 消息、多模态 content）
 	apiMessages := make([]map[string]interface{}, 0, len(messages))
 	for _, msg := range messages {
+		content := buildOpenAIContent(msg)
 		apiMsg := map[string]interface{}{
 			"role":    msg.Role,
-			"content": msg.Content,
+			"content": content,
 		}
 		// 如果是 tool 消息，需要添加 tool_call_id
 		if msg.Role == "tool" {
@@ -271,9 +293,10 @@ func (c *OpenAIClient) ChatWithToolsStream(ctx context.Context, messages []llm.M
 	// 转换消息格式（与 ChatWithTools 相同）
 	apiMessages := make([]map[string]interface{}, 0, len(messages))
 	for _, msg := range messages {
+		content := buildOpenAIContent(msg)
 		apiMsg := map[string]interface{}{
 			"role":    msg.Role,
-			"content": msg.Content,
+			"content": content,
 		}
 		if msg.Role == "tool" {
 			apiMsg["tool_call_id"] = msg.ToolCallID

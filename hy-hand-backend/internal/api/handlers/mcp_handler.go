@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -130,6 +131,18 @@ func (h *MCPHandler) GetAgentMCPServers(c *gin.Context) {
 	c.JSON(http.StatusOK, servers)
 }
 
+// GetAgentBindings 获取 Agent 的 MCP 绑定详情（含绑定 config）
+func (h *MCPHandler) GetAgentBindings(c *gin.Context) {
+	agentID := c.Param("agent_id")
+	bindings, err := h.mcpService.GetBindings(agentID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, bindings)
+}
+
 // RefreshMCPServer 手动刷新 MCP Server 信息
 // POST /api/mcp/servers/:id/refresh
 func (h *MCPHandler) RefreshMCPServer(c *gin.Context) {
@@ -174,4 +187,36 @@ func (h *MCPHandler) ParseServerFromURL(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, parsed)
+}
+
+// GetMCPServerToolsLive 实时获取 MCP Server 工具列表（直接调用 MCP tools/list）
+// GET /api/mcp/servers/:id/tools/live
+func (h *MCPHandler) GetMCPServerToolsLive(c *gin.Context) {
+	id := c.Param("id")
+	server, err := h.mcpService.GetMCPServer(id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Server not found"})
+		return
+	}
+	if server.URL == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Server URL is empty"})
+		return
+	}
+
+	client := mcp.NewMCPClientWithTimeout(server.URL, 30*time.Second)
+	tools, listErr := client.ListTools()
+	if listErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error":   "Failed to list tools from MCP server",
+			"details": listErr.Error(),
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"server_id": server.ID,
+		"name":      server.Name,
+		"url":       server.URL,
+		"tools":     tools,
+	})
 }

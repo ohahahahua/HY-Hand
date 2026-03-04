@@ -8,13 +8,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/a2aproject/a2a-go/a2a"
 	a2apkg "github.com/hy-hand/backend/internal/a2a"
 	"github.com/hy-hand/backend/internal/chat"
+	"github.com/hy-hand/backend/internal/database/models"
 	"github.com/hy-hand/backend/internal/llm"
+	"github.com/hy-hand/backend/internal/llm/capabilities"
 	"github.com/hy-hand/backend/internal/mcp"
 	"github.com/hy-hand/backend/internal/monitoring"
 	"github.com/hy-hand/backend/pkg/logger"
@@ -39,10 +42,10 @@ type AgentBootstrapConfig struct {
 
 // MCPServerBootstrap MCP Server 启动信息
 type MCPServerBootstrap struct {
-	ID    string              `json:"id"`
-	Name  string              `json:"name"`
-	URL   string              `json:"url"`
-	Tools []MCPToolBootstrap  `json:"tools"`
+	ID    string             `json:"id"`
+	Name  string             `json:"name"`
+	URL   string             `json:"url"`
+	Tools []MCPToolBootstrap `json:"tools"`
 }
 
 // MCPToolBootstrap MCP 工具启动信息
@@ -207,7 +210,7 @@ func main() {
 	// Chat API（供前端直接调用或主服务内部调用，支持流式 + 多轮）
 	mux.HandleFunc("/api/chat", func(w http.ResponseWriter, r *http.Request) {
 		log.Info("Received /api/chat request from %s", r.RemoteAddr)
-		
+
 		if r.Method != http.MethodPost {
 			log.Warn("/api/chat: Method not allowed: %s", r.Method)
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -215,8 +218,9 @@ func main() {
 		}
 
 		var req struct {
-			Message string `json:"message"`
-			Stream  *bool  `json:"stream"` // 默认 true
+			Message   string `json:"message"`
+			SessionID string `json:"session_id"`
+			Stream    *bool  `json:"stream"` // 默认 true
 			History []struct {
 				Role    string `json:"role"`
 				Content string `json:"content"`
@@ -229,6 +233,25 @@ func main() {
 			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return
 		}
+		req.SessionID = strings.TrimSpace(req.SessionID)
+		if monitoringService == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			json.NewEncoder(w).Encode(map[string]string{"error": "session service unavailable: DB is not configured"})
+			return
+		}
+		resolvedSessionID, createdSession, err := ensureChatSession(monitoringService, req.SessionID, agentID)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]string{"error": "session not found"})
+			return
+		}
+		req.SessionID = resolvedSessionID
+		w.Header().Set("X-Session-ID", req.SessionID)
+		if createdSession {
+			log.Info("/api/chat: Auto-created session %s for first-turn chat", req.SessionID)
+		}
 
 		// 转换历史消息
 		var llmHistory []llm.Message
@@ -238,15 +261,92 @@ func main() {
 				Content: h.Content,
 			})
 		}
+		// history 为空时，自动从 session 中恢复对话历史
+		if len(llmHistory) == 0 {
+			restored, restoreErr := loadHistoryFromSession(monitoringService, req.SessionID)
+			if restoreErr != nil {
+				log.Warn("/api/chat: Failed to restore history from session %s: %v", req.SessionID, restoreErr)
+			} else if len(restored) > 0 {
+				llmHistory = restored
+				log.Info("/api/chat: Restored %d history messages from session %s", len(llmHistory), req.SessionID)
+			}
+		}
 
 		// 默认流式，只有明确传 stream=false 才走非流式
 		useStream := req.Stream == nil || *req.Stream
 		log.Info("/api/chat: Processing message (len=%d, stream=%v, history=%d)", len(req.Message), useStream, len(llmHistory))
 
-		cfg := handler.BuildChatConfig(llmHistory)
+		renderResult, renderErr := handler.preRenderSystemPrompt(r.Context(), req.Message, llmHistory)
+		if renderErr != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]string{"error": renderErr.Error()})
+			return
+		}
+		if renderResult != nil && (renderResult.Status == "missing_params" || renderResult.Status == "failed") {
+			msg := renderResult.AskMessage
+			if msg == "" {
+				if renderResult.Status == "failed" {
+					msg = "参数渲染失败，请稍后重试。"
+				} else {
+					msg = "请先补充必要参数后再继续。"
+				}
+			}
+			if useStream {
+				flusher, ok := w.(http.Flusher)
+				if !ok {
+					http.Error(w, "Streaming not supported", http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("Connection", "keep-alive")
+				w.Header().Set("X-Accel-Buffering", "no")
+				fmt.Fprintf(w, "event: session\n")
+				sessionPayload, _ := json.Marshal(map[string]string{"session_id": req.SessionID})
+				fmt.Fprintf(w, "data: %s\n\n", string(sessionPayload))
+				payload, _ := json.Marshal(map[string]interface{}{
+					"type":    "missing_params",
+					"status":  renderResult.Status,
+					"content": msg,
+					"data":    renderResult,
+				})
+				fmt.Fprintf(w, "event: missing_params\n")
+				fmt.Fprintf(w, "data: %s\n\n", string(payload))
+				finalPayload, _ := json.Marshal(map[string]string{"message": msg, "session_id": req.SessionID})
+				fmt.Fprintf(w, "event: final\n")
+				fmt.Fprintf(w, "data: %s\n\n", string(finalPayload))
+				fmt.Fprintf(w, "event: done\ndata: {}\n\n")
+				flusher.Flush()
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"session_id": req.SessionID,
+				"response": msg,
+				"steps": []chat.Step{
+					{
+						Type:    "missing_params",
+						Content: msg,
+						Metadata: map[string]interface{}{
+							"status": renderResult.Status,
+							"data":   renderResult,
+						},
+						Timestamp: time.Now(),
+					},
+				},
+			})
+			return
+		}
+		overridePrompt := ""
+		if renderResult != nil {
+			overridePrompt = renderResult.RenderedSystemPrompt
+		}
+		cfg := handler.BuildChatConfigWithSystemPrompt(llmHistory, overridePrompt)
+		cfg.SessionID = req.SessionID
 
 		if useStream {
-			// SSE 流式响应
+			// SSE 流式响应（自定义执行，保证会话消息可持久化）
 			flusher, ok := w.(http.Flusher)
 			if !ok {
 				http.Error(w, "Streaming not supported", http.StatusInternalServerError)
@@ -258,10 +358,28 @@ func main() {
 			w.Header().Set("Connection", "keep-alive")
 			w.Header().Set("X-Accel-Buffering", "no")
 
-			chat.ExecuteChatSSE(r.Context(), cfg, req.Message, &chat.FlusherWriter{
-				W:       w,
-				FlushFn: flusher.Flush,
-			})
+			writeEvent := func(event string, data interface{}) {
+				payload, _ := json.Marshal(data)
+				fmt.Fprintf(w, "event: %s\n", event)
+				fmt.Fprintf(w, "data: %s\n\n", string(payload))
+				flusher.Flush()
+			}
+			cfg.OnStep = func(step chat.Step) {
+				writeEvent(step.Type, step)
+			}
+			writeEvent("session", map[string]string{"session_id": req.SessionID})
+
+			result, execErr := chat.ExecuteChat(r.Context(), cfg, req.Message)
+			if execErr != nil {
+				writeEvent("error", map[string]string{"error": execErr.Error()})
+				writeEvent("done", map[string]interface{}{})
+				return
+			}
+			if saveErr := appendSessionExchange(monitoringService, req.SessionID, req.Message, result.Response); saveErr != nil {
+				log.Warn("/api/chat: Failed to save session messages for %s: %v", req.SessionID, saveErr)
+			}
+			writeEvent("final", map[string]string{"message": result.Response, "session_id": req.SessionID})
+			writeEvent("done", map[string]interface{}{})
 			return
 		}
 
@@ -275,9 +393,16 @@ func main() {
 			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return
 		}
+		if saveErr := appendSessionExchange(monitoringService, req.SessionID, req.Message, result.Response); saveErr != nil {
+			log.Warn("/api/chat: Failed to save session messages for %s: %v", req.SessionID, saveErr)
+		}
 
 		log.Info("/api/chat: Response sent (len=%d)", len(result.Response))
-		json.NewEncoder(w).Encode(result)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"session_id": req.SessionID,
+			"response":   result.Response,
+			"steps":      result.Steps,
+		})
 	})
 
 	// 创建 HTTP 服务器
@@ -329,6 +454,96 @@ func main() {
 	log.Info("Agent stopped")
 }
 
+func loadHistoryFromSession(monSvc *monitoring.Service, sessionID string) ([]llm.Message, error) {
+	if monSvc == nil || strings.TrimSpace(sessionID) == "" {
+		return nil, nil
+	}
+	raw, err := monSvc.GetSessionMessages(sessionID)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
+		return nil, err
+	}
+
+	var items []map[string]interface{}
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+
+	history := make([]llm.Message, 0, len(items))
+	for _, item := range items {
+		role, _ := item["role"].(string)
+		content, _ := item["content"].(string)
+		role = strings.TrimSpace(role)
+		content = strings.TrimSpace(content)
+		if (role == "user" || role == "assistant") && content != "" {
+			history = append(history, llm.Message{
+				Role:    role,
+				Content: content,
+			})
+		}
+	}
+	return history, nil
+}
+
+func appendSessionExchange(monSvc *monitoring.Service, sessionID, userMessage, assistantMessage string) error {
+	if monSvc == nil || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	raw, err := monSvc.GetSessionMessages(sessionID)
+	if err != nil {
+		return err
+	}
+
+	entries := []map[string]interface{}{}
+	if len(raw) > 0 && string(raw) != "null" {
+		if unmarshalErr := json.Unmarshal(raw, &entries); unmarshalErr != nil {
+			return unmarshalErr
+		}
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	entries = append(entries,
+		map[string]interface{}{
+			"role":    "user",
+			"content": userMessage,
+			"time":    now,
+		},
+		map[string]interface{}{
+			"role":    "assistant",
+			"content": assistantMessage,
+			"time":    now,
+		},
+	)
+
+	// 防止会话消息无限增长：仅保留最近 200 条
+	if len(entries) > 200 {
+		entries = entries[len(entries)-200:]
+	}
+
+	encoded, err := json.Marshal(entries)
+	if err != nil {
+		return err
+	}
+	return monSvc.SaveSessionMessages(sessionID, encoded)
+}
+
+func ensureChatSession(monSvc *monitoring.Service, sessionID, agentID string) (string, bool, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if monSvc == nil {
+		return "", false, fmt.Errorf("monitoring service unavailable")
+	}
+	if sessionID == "" {
+		created, err := monSvc.CreateSession(agentID, nil)
+		if err != nil {
+			return "", false, err
+		}
+		return created.ID, true, nil
+	}
+	if _, err := monSvc.GetSession(sessionID); err != nil {
+		return "", false, err
+	}
+	return sessionID, false, nil
+}
+
 // fetchAgentConfig 从主服务 API 获取 Agent 配置
 func fetchAgentConfig(apiBaseURL, agentID string, log logger.Logger) (*AgentBootstrapConfig, error) {
 	url := fmt.Sprintf("%s/agents/%s/bootstrap", apiBaseURL, agentID)
@@ -374,12 +589,12 @@ func fetchAgentConfig(apiBaseURL, agentID string, log logger.Logger) (*AgentBoot
 // registerAgent 注册 Agent 到主服务
 func registerAgent(apiBaseURL string, card *a2a.AgentCard, log logger.Logger) error {
 	url := fmt.Sprintf("%s/registry/agents", apiBaseURL)
-	
+
 	data, err := json.Marshal(card)
 	if err != nil {
 		return fmt.Errorf("failed to marshal card: %w", err)
 	}
-	
+
 	log.Info("Registering agent to: %s", url)
 	log.Info("  Request Body: %s", string(data))
 
@@ -496,7 +711,7 @@ type AgentMessageHandler struct {
 	agentID           string
 	agentName         string
 	llmClient         llm.Client
-	llmConfigInfo     *chat.LLMConfigInfo       // LLM 配置摘要（用于日志打印）
+	llmConfigInfo     *chat.LLMConfigInfo // LLM 配置摘要（用于日志打印）
 	config            map[string]interface{}
 	apiBaseURL        string
 	logger            logger.Logger
@@ -566,6 +781,7 @@ func (h *AgentMessageHandler) initMCPTools(servers []MCPServerBootstrap) {
 
 		for _, tool := range tools {
 			h.mcpTools = append(h.mcpTools, chat.MCPToolRef{
+				ServerID:    srv.ID,
 				ServerURL:   srv.URL,
 				ServerName:  srv.Name,
 				ToolName:    tool.Name,
@@ -599,12 +815,17 @@ func (h *AgentMessageHandler) callMCPTool(ctx context.Context, serverURL, toolNa
 	return text, nil
 }
 
-
 // BuildChatConfig 构建统一聊天配置（测试和线上共用）
 // history 为多轮对话历史，可为 nil（单轮对话）
 func (h *AgentMessageHandler) BuildChatConfig(history []llm.Message) *chat.ChatConfig {
+	return h.BuildChatConfigWithSystemPrompt(history, "")
+}
+
+func (h *AgentMessageHandler) BuildChatConfigWithSystemPrompt(history []llm.Message, systemPromptOverride string) *chat.ChatConfig {
 	systemPrompt := ""
-	if sp, ok := h.config["system_prompt"].(string); ok && sp != "" {
+	if strings.TrimSpace(systemPromptOverride) != "" {
+		systemPrompt = systemPromptOverride
+	} else if sp, ok := h.config["system_prompt"].(string); ok && sp != "" {
 		systemPrompt = sp
 	}
 	if h.logger != nil {
@@ -631,18 +852,34 @@ func (h *AgentMessageHandler) BuildChatConfig(history []llm.Message) *chat.ChatC
 		enableThinking = &et
 	}
 
+	visionSupported := false
+	fetchMediaProxyURL := ""
+	if h.llmConfigInfo != nil {
+		caps := capabilities.GetCapabilitiesByModel(h.llmConfigInfo.Provider, h.llmConfigInfo.Model)
+		for _, cap := range caps {
+			if cap != nil && cap.ID == "vision" {
+				visionSupported = true
+				fetchMediaProxyURL = h.llmConfigInfo.ProxyURL
+				break
+			}
+		}
+	}
+
 	cfg := &chat.ChatConfig{
-		LLMClient:         h.llmClient,
-		LLMConfigInfo:     h.llmConfigInfo,
-		SystemPrompt:      systemPrompt,
-		History:           history,
-		CallableAgents:    h.callableAgents,
-		CallAgentFn:       h.callAgent,
-		Logger:            h.logger,
-		MaxIterations:     maxIterations,
-		MonitoringService: h.monitoringService,
-		AgentID:           h.agentID,
-		EnableThinking:    enableThinking,
+		LLMClient:          h.llmClient,
+		LLMConfigInfo:      h.llmConfigInfo,
+		SystemPrompt:       systemPrompt,
+		History:            history,
+		CallableAgents:     h.callableAgents,
+		PromptParams:       chat.ParsePromptParamsFromConfig(h.config),
+		CallAgentFn:        h.callAgent,
+		Logger:             h.logger,
+		MaxIterations:      maxIterations,
+		MonitoringService:  h.monitoringService,
+		AgentID:            h.agentID,
+		EnableThinking:     enableThinking,
+		VisionSupported:    visionSupported,
+		FetchMediaProxyURL: fetchMediaProxyURL,
 	}
 
 	// 注入 MCP 工具（如果有绑定的 MCP Server）
@@ -676,11 +913,66 @@ func (h *AgentMessageHandler) HandleMessage(ctx context.Context, userMessage str
 		})
 	}
 
-	result, err := chat.ExecuteChat(ctx, h.BuildChatConfig(llmHistory), userMessage)
+	renderResult, renderErr := h.preRenderSystemPrompt(ctx, userMessage, llmHistory)
+	if renderErr != nil {
+		return "", renderErr
+	}
+	if renderResult != nil && (renderResult.Status == "missing_params" || renderResult.Status == "failed") {
+		msg := strings.TrimSpace(renderResult.AskMessage)
+		if msg == "" {
+			if renderResult.Status == "failed" {
+				msg = "参数渲染失败，请稍后重试。"
+			} else {
+				msg = "请先补充必要参数后再继续。"
+			}
+		}
+		return msg, nil
+	}
+	overridePrompt := ""
+	if renderResult != nil {
+		overridePrompt = renderResult.RenderedSystemPrompt
+	}
+
+	result, err := chat.ExecuteChat(ctx, h.BuildChatConfigWithSystemPrompt(llmHistory, overridePrompt), userMessage)
 	if err != nil {
 		return "", err
 	}
 	return result.Response, nil
+}
+
+func (h *AgentMessageHandler) preRenderSystemPrompt(ctx context.Context, userMessage string, history []llm.Message) (*chat.PromptRenderResult, error) {
+	if h.agentID == models.SystemAgentIDPromptRenderer {
+		return &chat.PromptRenderResult{
+			Status:               "completed",
+			RenderedSystemPrompt: getString(h.config, "system_prompt"),
+		}, nil
+	}
+	systemPrompt := getString(h.config, "system_prompt")
+	promptParams := chat.ParsePromptParamsFromConfig(h.config)
+	if strings.TrimSpace(systemPrompt) == "" || len(promptParams) == 0 {
+		return &chat.PromptRenderResult{
+			Status:               "completed",
+			RenderedSystemPrompt: systemPrompt,
+		}, nil
+	}
+
+	reqMsg := chat.BuildPromptRenderRequestMessage(systemPrompt, promptParams, userMessage, history)
+	out, err := h.callAgent(ctx, models.SystemAgentIDPromptRenderer, reqMsg)
+	if err != nil {
+		return nil, fmt.Errorf("prompt renderer call failed: %w", err)
+	}
+	result, err := chat.ParsePromptRenderResult(out)
+	if err != nil {
+		return nil, fmt.Errorf("invalid prompt renderer response: %w", err)
+	}
+	if result.Status == "" {
+		result.Status = "failed"
+	}
+	if result.Status == "completed" && strings.TrimSpace(result.RenderedSystemPrompt) == "" {
+		result.Status = "failed"
+		result.Error = "rendered_system_prompt is empty"
+	}
+	return result, nil
 }
 
 // callAgent 通过 A2A 协议调用其他 Agent
@@ -694,4 +986,14 @@ func (h *AgentMessageHandler) callAgent(ctx context.Context, targetAgentID, mess
 	}
 
 	return result, nil
+}
+
+func getString(m map[string]interface{}, key string) string {
+	if m == nil {
+		return ""
+	}
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
 }

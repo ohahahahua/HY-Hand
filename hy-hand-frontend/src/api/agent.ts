@@ -51,6 +51,7 @@ export const agentApi = {
     system_prompt?: string;
     history?: Array<{ role: string; content: string }>;
     callable_agents?: Array<{ id: string; name: string; description: string }>;
+    prompt_params?: Array<Record<string, any>>;
     enable_thinking?: boolean;
   }) {
     return http.post(`/agents/${id}/test`, { ...data, stream: false })
@@ -64,9 +65,12 @@ export const agentApi = {
       llm_config_id: string
       session_id?: string
       system_prompt?: string
-      history?: Array<{ role: string; content: string }>
+      history?: Array<{ role: string; content?: string; content_parts?: any[]; tool_calls?: any[]; tool_call_id?: string; name?: string }>
       callable_agents?: Array<{ id: string; name: string; description: string }>
+      prompt_params?: Array<Record<string, any>>
       enable_thinking?: boolean  // 是否开启深度思考（仅模型支持时有效）
+      use_vision?: boolean      // 是否使用视觉能力（需模型支持）
+      attachments?: Array<{ data: string; mime_type: string }>  // 图片附件 base64
     },
     onEvent: (event: { type: string; data: any }) => void,
     onError?: (error: Error) => void,
@@ -91,6 +95,8 @@ export const agentApi = {
         const reader = response.body!.getReader()
         const decoder = new TextDecoder()
         let buffer = ''
+        let currentEvent = ''
+        let doneEmitted = false
 
         while (true) {
           const { done, value } = await reader.read()
@@ -98,10 +104,8 @@ export const agentApi = {
 
           buffer += decoder.decode(value, { stream: true })
           const lines = buffer.split('\n')
-          // 保留最后一个可能不完整的行
           buffer = lines.pop() || ''
 
-          let currentEvent = ''
           for (const line of lines) {
             if (line.startsWith('event: ')) {
               currentEvent = line.slice(7).trim()
@@ -110,8 +114,11 @@ export const agentApi = {
               try {
                 const data = JSON.parse(dataStr)
                 if (currentEvent === 'done') {
-                  onDone?.()
-                } else {
+                  if (!doneEmitted) {
+                    doneEmitted = true
+                    onDone?.()
+                  }
+                } else if (currentEvent) {
                   onEvent({ type: currentEvent, data })
                 }
               } catch {
@@ -122,8 +129,10 @@ export const agentApi = {
           }
         }
 
-        // 处理 buffer 中剩余的内容
-        onDone?.()
+        // 流结束兜底：确保 onDone 至少被调用一次
+        if (!doneEmitted) {
+          onDone?.()
+        }
       })
       .catch((err) => {
         if (err.name !== 'AbortError') {

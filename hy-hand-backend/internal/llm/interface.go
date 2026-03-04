@@ -5,13 +5,24 @@ import (
 	"encoding/json"
 )
 
+// ContentPart 多模态消息内容单元（文本或图片）
+// [做什么] 支持 vision 模型的消息格式，Content 与 ContentParts 二选一
+// [关键逻辑] ContentParts 非空时 provider 按 OpenAI/Gemini 规范构建 content 数组
+// [陷阱提示] ImageURL 为 data:image/xxx;base64,xxx 或 https:// 格式
+type ContentPart struct {
+	Type     string `json:"type"`               // "text", "image_url"
+	Text     string `json:"text,omitempty"`    // type=text 时使用
+	ImageURL string `json:"image_url,omitempty"` // type=image_url 时使用，data URL 或 https URL
+}
+
 // Message LLM 消息
 type Message struct {
-	Role       string     `json:"role"`                  // "system", "user", "assistant", "tool"
-	Content    string     `json:"content"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`  // assistant 消息中的工具调用
-	ToolCallID string     `json:"tool_call_id,omitempty"` // tool 消息中的工具调用 ID
-	Name       string     `json:"name,omitempty"`         // tool 消息中的工具名称
+	Role        string        `json:"role"`                   // "system", "user", "assistant", "tool"
+	Content     string        `json:"content"`                 // 纯文本内容
+	ContentParts []ContentPart `json:"content_parts,omitempty"` // 多模态：非空时优先使用，否则用 Content
+	ToolCalls   []ToolCall    `json:"tool_calls,omitempty"`    // assistant 消息中的工具调用
+	ToolCallID  string        `json:"tool_call_id,omitempty"`  // tool 消息中的工具调用 ID
+	Name        string        `json:"name,omitempty"`          // tool 消息中的工具名称
 }
 
 // Tool 工具定义
@@ -23,9 +34,10 @@ type Tool struct {
 
 // ToolCall 工具调用
 type ToolCall struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"` // JSON string
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Arguments       string `json:"arguments"`        // JSON string
+	ThoughtSignature []byte `json:"-"`              // Gemini 3 思考模型：回传时 FunctionCall Part 必需，不序列化到 JSON
 }
 
 // ParseArguments 解析工具调用参数

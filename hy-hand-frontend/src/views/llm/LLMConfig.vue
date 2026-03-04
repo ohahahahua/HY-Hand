@@ -291,7 +291,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, h } from 'vue'
+import { ref, reactive, computed, watch, h, onActivated } from 'vue'
 import { ElMessage, ElMessageBox, ElTooltip, type FormInstance } from 'element-plus'
 import { llmApi } from '@/api/llm'
 import type { LLMConfig, LLMProvider } from '@/types'
@@ -936,6 +936,11 @@ const handleFileImport = (uploadFile: any) => {
 
 // 初始加载
 loadData()
+
+// 从 keep-alive 缓存激活时刷新数据
+onActivated(() => {
+  loadData()
+})
 </script>
 
 <style scoped>

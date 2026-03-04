@@ -177,6 +177,7 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 			mcpGroup.POST("/servers", mcpHandler.CreateMCPServer)
 			mcpGroup.POST("/servers/parse-url", mcpHandler.ParseServerFromURL) // 从 URL 解析 MCP Server
 			mcpGroup.GET("/servers/:id", mcpHandler.GetMCPServer)
+			mcpGroup.GET("/servers/:id/tools/live", mcpHandler.GetMCPServerToolsLive) // 实时调用 MCP 获取工具列表
 			mcpGroup.PUT("/servers/:id", mcpHandler.UpdateMCPServer)
 			mcpGroup.DELETE("/servers/:id", mcpHandler.DeleteMCPServer)
 			mcpGroup.POST("/servers/:id/refresh", mcpHandler.RefreshMCPServer) // 手动刷新 MCP Server 信息
@@ -185,6 +186,7 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 			mcpGroup.POST("/bindings", mcpHandler.BindAgent)
 			mcpGroup.DELETE("/bindings", mcpHandler.UnbindAgent)
 			mcpGroup.GET("/agents/:agent_id/servers", mcpHandler.GetAgentMCPServers)
+			mcpGroup.GET("/agents/:agent_id/bindings", mcpHandler.GetAgentBindings)
 		}
 
 		// 外部 MCP 注册接口（Push 模式）

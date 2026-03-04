@@ -139,6 +139,28 @@
                   </div>
                 </el-form-item>
 
+                <!-- 使用视觉开关（仅当模型支持时显示） -->
+                <el-form-item 
+                  v-if="visionSupported"
+                  class="thinking-toggle-item"
+                >
+                  <template #label>
+                    <div class="thinking-label">
+                      <span>使用视觉</span>
+                    </div>
+                  </template>
+                  <div class="thinking-control">
+                    <el-switch
+                      v-model="config.use_vision"
+                      active-text="开启"
+                      inactive-text="关闭"
+                    />
+                    <div class="form-tip" style="margin-top: 4px;">
+                      开启后测试输入区可上传图片附件，模型可分析图片/视频链接；关闭则仅文本模式
+                    </div>
+                  </div>
+                </el-form-item>
+
                 <!-- Push Notification 开关 -->
                 <el-form-item class="thinking-toggle-item">
                   <template #label>
@@ -178,11 +200,15 @@
                   恢复默认
                 </el-button>
               </div>
-              <el-input
-                v-model="config.system_prompt"
-                type="textarea"
-                :rows="12"
-                placeholder="在这里定义 Agent 的角色、能力和行为规范...
+              <div class="system-prompt-editor">
+                <el-input
+                  ref="systemPromptInputRef"
+                  v-model="config.system_prompt"
+                  type="textarea"
+                  :rows="12"
+                  @keydown="handleSystemPromptKeydown"
+                  @keyup="handleSystemPromptKeyup"
+                  placeholder="在这里定义 Agent 的角色、能力和行为规范...
 
 例如：
 你是一个专业的编程助手，擅长以下领域：
@@ -191,7 +217,47 @@
 - 调试和问题排查
 
 请用清晰、专业的方式回答用户的问题。"
-              />
+                />
+                <div v-if="showPromptAtMenu" class="prompt-at-menu">
+                  <div class="prompt-at-menu-item" @click="openParamCreateDialog">
+                    新增参数
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 提示词参数 -->
+            <div class="config-section">
+              <div class="section-title">
+                <el-icon><Tickets /></el-icon>
+                提示词参数
+                <el-tag size="small" type="info" style="margin-left: 8px">
+                  {{ promptParams.length }} 个
+                </el-tag>
+              </div>
+              <div class="form-tip" style="margin-bottom: 8px;" v-pre>
+                支持占位符：<code>{{source:path.to.value}}</code> / <code>{{source:path.to.value|default=xxx}}</code>
+              </div>
+              <el-table v-if="promptParams.length > 0" :data="promptParams" size="small" border>
+                <el-table-column label="参数键" min-width="200">
+                  <template #default="{ row }">
+                    <el-tag size="small" type="success">{{ row.key || `${row.source}:${row.path}` }}</el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="source" label="来源" width="100" />
+                <el-table-column prop="path" label="路径" min-width="180" />
+                <el-table-column prop="mcp_server_id" label="MCP 来源" min-width="180" show-overflow-tooltip />
+                <el-table-column label="必填" width="90">
+                  <template #default="{ row }">
+                    <el-tag size="small" :type="row.required ? 'warning' : 'info'">
+                      {{ row.required ? '是' : '否' }}
+                    </el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="default" label="默认值" min-width="140" show-overflow-tooltip />
+                <el-table-column prop="tool_name" label="绑定工具" min-width="180" show-overflow-tooltip />
+              </el-table>
+              <el-empty v-else description="暂无参数" />
             </div>
 
             <!-- 可调用的 Agent（A2A） -->
@@ -241,6 +307,16 @@
                 <el-tag size="small" type="info" style="margin-left: 8px">
                   {{ selectedTools.length }} 个 Server{{ boundToolsCount > 0 ? ` / ${boundToolsCount} 个工具` : '' }}
                 </el-tag>
+                <el-button
+                  type="primary"
+                  link
+                  size="small"
+                  style="margin-left: auto;"
+                  :disabled="selectedTools.length === 0"
+                  @click="openToolPolicyDialog"
+                >
+                  工具管理
+                </el-button>
               </div>
               <!-- 已选择的 MCP Server 摘要 -->
               <div class="selection-summary" @click="showToolDialog = true">
@@ -411,6 +487,14 @@
                         </transition>
                       </div>
 
+                      <!-- ===== 中间步骤结果（ReAct 步骤摘要） ===== -->
+                      <div v-else-if="block.type === 'intermediate'" class="intermediate-block">
+                        <div class="intermediate-label">步骤结果</div>
+                        <div class="intermediate-content">
+                          <MarkdownRenderer :content="(block as IntermediateBlock).content" />
+                        </div>
+                      </div>
+
                       <!-- ===== 内容块（流式打字机渲染） ===== -->
                       <div v-else-if="block.type === 'content'" class="content-block">
                         <MarkdownRenderer :content="(block as ContentBlock).content" />
@@ -434,14 +518,43 @@
             :disabled="chatLoading"
           >
             <template #append>
-              <el-button
-                type="primary"
-                @click="sendMessage"
-                :loading="chatLoading"
-                :disabled="!inputMessage.trim()"
-              >
-                <el-icon><Promotion /></el-icon>
-              </el-button>
+              <div class="chat-input-append">
+                <el-upload
+                  v-if="visionSupported && config.use_vision"
+                  :auto-upload="false"
+                  :show-file-list="false"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  :limit="4"
+                  :on-change="(f: any) => handleChatImageSelect(f)"
+                >
+                  <el-button
+                    class="append-icon-btn"
+                    :disabled="chatLoading"
+                    title="添加图片"
+                  >
+                    <el-badge :value="chatAttachments.length || undefined" :hidden="chatAttachments.length === 0" :max="9">
+                      <el-icon><Link /></el-icon>
+                    </el-badge>
+                  </el-button>
+                </el-upload>
+                <el-button
+                  v-if="visionSupported && config.use_vision && chatAttachments.length > 0"
+                  class="append-icon-btn append-clear-btn"
+                  :disabled="chatLoading"
+                  title="清空附件"
+                  @click="chatAttachments = []"
+                >
+                  <el-icon><CircleClose /></el-icon>
+                </el-button>
+                <el-button
+                  type="primary"
+                  @click="sendMessage"
+                  :loading="chatLoading"
+                  :disabled="!inputMessage.trim() && chatAttachments.length === 0"
+                >
+                  <el-icon><Promotion /></el-icon>
+                </el-button>
+              </div>
             </template>
           </el-input>
         </div>
@@ -588,6 +701,51 @@
     <template #footer>
       <span class="dialog-footer-info">已绑定 {{ selectedTools.length }} 个 MCP Server</span>
       <el-button @click="showToolDialog = false">关闭</el-button>
+    </template>
+  </el-dialog>
+
+  <!-- MCP 工具用途管理对话框 -->
+  <el-dialog
+    v-model="showToolPolicyDialog"
+    title="MCP 工具管理"
+    width="760px"
+  >
+    <div class="dialog-tip">
+      <el-icon><InfoFilled /></el-icon>
+      配置每个工具的用途：用于 Prompt 渲染（render）或允许 LLM 调用（llm）
+    </div>
+    <div v-if="selectedServersDetailed.length > 0" class="tool-policy-list">
+      <div v-for="server in selectedServersDetailed" :key="server.id" class="tool-policy-server">
+        <div class="tool-policy-server-header">
+          <span class="tool-policy-server-name">{{ server.name }}</span>
+          <el-tag size="small" type="info">{{ getServerTools(server).length }} tools</el-tag>
+        </div>
+        <div v-if="getServerTools(server).length > 0" class="tool-policy-tools">
+          <div v-for="tool in getServerTools(server)" :key="server.id + '-' + tool.name" class="tool-policy-item">
+            <div class="tool-policy-item-name">{{ tool.name }}</div>
+            <div class="tool-policy-item-actions">
+              <el-checkbox
+                :model-value="isToolPolicyChecked(server.id, tool.name, 'render')"
+                @change="(checked: boolean) => toggleToolPolicy(server.id, tool.name, 'render', checked)"
+              >
+                渲染
+              </el-checkbox>
+              <el-checkbox
+                :model-value="isToolPolicyChecked(server.id, tool.name, 'llm')"
+                @change="(checked: boolean) => toggleToolPolicy(server.id, tool.name, 'llm', checked)"
+              >
+                LLM
+              </el-checkbox>
+            </div>
+          </div>
+        </div>
+        <el-empty v-else description="该 Server 无工具列表" :image-size="56" />
+      </div>
+    </div>
+    <el-empty v-else description="请先绑定 MCP Server" />
+    <template #footer>
+      <el-button @click="refreshSelectedServerTools">刷新工具列表</el-button>
+      <el-button @click="showToolPolicyDialog = false">关闭</el-button>
     </template>
   </el-dialog>
 
@@ -758,10 +916,95 @@
       </el-button>
     </template>
   </el-dialog>
+
+  <!-- @ 新增参数对话框 -->
+  <el-dialog
+    v-model="paramCreateDialogVisible"
+    title="新增提示词参数"
+    width="640px"
+  >
+    <div class="form-tip" style="margin-bottom: 12px;">
+      先选择来源，再选择路径；MCP 参数建议绑定具体工具，避免回填歧义。
+    </div>
+    <el-form label-position="top">
+      <el-form-item label="参数来源 source">
+        <el-radio-group v-model="paramCreateForm.source">
+          <el-radio-button label="user" value="user" />
+          <el-radio-button label="mcp" value="mcp" />
+          <el-radio-button label="session" value="session" />
+          <el-radio-button label="agent" value="agent" />
+        </el-radio-group>
+      </el-form-item>
+      <el-form-item v-if="paramCreateForm.source === 'mcp'" label="MCP 来源（Server）">
+        <el-select
+          v-model="paramCreateForm.mcp_server_id"
+          filterable
+          style="width: 100%"
+          placeholder="先选择 MCP Server"
+        >
+          <el-option
+            v-for="srv in selectedServersDetailed"
+            :key="srv.id"
+            :label="`${srv.name} (${srv.id})`"
+            :value="srv.id"
+          />
+        </el-select>
+      </el-form-item>
+      <el-form-item v-if="paramCreateForm.source === 'mcp'" label="绑定工具名 tool_name（建议必选）">
+        <el-select
+          v-model="paramCreateForm.tool_name"
+          filterable
+          clearable
+          style="width: 100%"
+          :disabled="!paramCreateForm.mcp_server_id"
+          placeholder="选择已注册工具"
+        >
+          <el-option
+            v-for="opt in paramCreateToolOptions"
+            :key="opt"
+            :label="opt"
+            :value="opt"
+          />
+        </el-select>
+      </el-form-item>
+      <el-form-item v-if="paramCreateForm.source !== 'mcp'" label="参数路径 path">
+        <el-select
+          v-model="paramCreateForm.path"
+          filterable
+          allow-create
+          default-first-option
+          style="width: 100%"
+          :placeholder="paramCreatePathPlaceholder"
+        >
+          <el-option
+            v-for="opt in paramCreatePathOptions"
+            :key="opt"
+            :label="opt"
+            :value="opt"
+          />
+        </el-select>
+      </el-form-item>
+      <div v-else class="form-tip" style="margin-top: -4px; margin-bottom: 12px;">
+        MCP 参数将按 Server + 工具名生成占位符键；注入时直接使用工具原始返回内容。
+      </div>
+      <el-form-item label="默认值 default（可选）">
+        <el-input v-model="paramCreateForm.default" placeholder="例如 unknown" />
+      </el-form-item>
+      <el-alert v-if="paramCreateValidationError" :title="paramCreateValidationError" type="warning" :closable="false" />
+      <div class="prompt-render-preview" style="margin-top: 12px;">
+        <div class="preview-label">占位符预览</div>
+        <el-input :model-value="paramCreateTokenPreview" readonly />
+      </div>
+    </el-form>
+    <template #footer>
+      <el-button @click="paramCreateDialogVisible = false">取消</el-button>
+      <el-button type="primary" :disabled="!canConfirmCreateParam" @click="confirmCreatePromptParam">确认插入</el-button>
+    </template>
+  </el-dialog>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted, onActivated, onDeactivated, nextTick } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onUnmounted, onActivated, onDeactivated, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { agentApi } from '@/api/agent'
@@ -781,12 +1024,43 @@ interface MCPServer {
   enabled: boolean
   tools_count: number
   source: string
+  config?: Record<string, any>
+}
+
+interface MCPBinding {
+  id: string
+  agent_id: string
+  mcp_server_id: string
+  priority: number
+  enabled: boolean
+  config?: Record<string, any>
+}
+
+interface LiveToolsResponse {
+  server_id: string
+  name: string
+  url: string
+  tools: Array<{ name: string; description?: string }>
 }
 
 interface CallableAgentConfig {
   id: string
   name: string
   description: string
+}
+
+interface PromptParamConfig {
+  key: string
+  source: string
+  path: string
+  required: boolean
+  default?: string
+  value?: string
+  mcp_server_id?: string
+  tool_name?: string
+  mcp_args?: Record<string, any>
+  ask_label?: string
+  description?: string
 }
 
 // ===== 消息块（Block）模型：按时间顺序排列，对标 Claude/DeepSeek 渲染模式 =====
@@ -803,6 +1077,7 @@ interface ThinkingBlock {
 interface ToolBlock {
   type: 'tool'
   toolName: string
+  mcpServerId?: string
   toolId?: string
   arguments?: string
   agentId?: string
@@ -822,7 +1097,13 @@ interface ContentBlock {
   streaming: boolean
 }
 
-type MessageBlock = ThinkingBlock | ToolBlock | ContentBlock
+/** 中间步骤结果（ReAct：每步摘要，供下一步作为输入） */
+interface IntermediateBlock {
+  type: 'intermediate'
+  content: string
+}
+
+type MessageBlock = ThinkingBlock | ToolBlock | ContentBlock | IntermediateBlock
 
 interface ChatMessage {
   role: 'user' | 'assistant'
@@ -855,6 +1136,72 @@ const getThinkingDuration = (block: ThinkingBlock): string => {
   if (!block.endTime) return ''
   const seconds = Math.round((block.endTime - block.startTime) / 1000)
   return seconds > 0 ? ` (${seconds}秒)` : ''
+}
+
+/** API history 单条：支持 user / assistant+tool_calls / tool */
+type HistoryItem = { role: string; content?: string; content_parts?: any[]; tool_calls?: any[]; tool_call_id?: string; name?: string }
+
+/**
+ * 从 messages 构建 API 所需的 history（含 tool_calls 与 tool 结果，符合 OpenAI 规范）
+ */
+const buildHistoryForApi = (msgs: ChatMessage[], _currentMessageContent: string): HistoryItem[] => {
+  const out: HistoryItem[] = []
+  const completed = msgs.filter(m => !m.streaming)
+  const toProcess = completed
+  if (completed.length > 0 && completed[completed.length - 1].role === 'user') {
+    toProcess.pop() // 当前 user 消息作为 message 单独传，不放 history
+  }
+  for (const msg of toProcess) {
+    if (msg.role === 'user') {
+      out.push({ role: 'user', content: msg.content || '' })
+      continue
+    }
+    if (msg.role === 'assistant') {
+      const blocks = msg.blocks || []
+      if (blocks.length === 0 && msg.content) {
+        out.push({ role: 'assistant', content: msg.content })
+        continue
+      }
+      let contentAcc = ''
+      for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i]
+        if (b.type === 'thinking') continue
+        if (b.type === 'content' || b.type === 'intermediate') {
+          contentAcc += (contentAcc ? '\n\n' : '') + (b.content || '')
+          continue
+        }
+        if (b.type === 'tool') {
+          const tb = b as ToolBlock
+          if (contentAcc) {
+            out.push({ role: 'assistant', content: contentAcc })
+            contentAcc = ''
+          }
+          const toolCalls: any[] = []
+          const toolResults: Array<{ id: string; name: string; content: string }> = []
+          let j = i
+          while (j < blocks.length && blocks[j].type === 'tool') {
+            const t = blocks[j] as ToolBlock
+            const id = t.toolId || `call_${j}`
+            const name = t.toolName || 'unknown'
+            const args = t.arguments || '{}'
+            toolCalls.push({ id, name, arguments: args })
+            const resContent = t.error ? `Error: ${t.error}` : (t.result || '')
+            toolResults.push({ id, name, content: resContent })
+            j++
+          }
+          i = j - 1
+          out.push({ role: 'assistant', tool_calls: toolCalls })
+          for (const tr of toolResults) {
+            out.push({ role: 'tool', tool_call_id: tr.id, name: tr.name, content: tr.content })
+          }
+        }
+      }
+      if (contentAcc) {
+        out.push({ role: 'assistant', content: contentAcc })
+      }
+    }
+  }
+  return out
 }
 
 /** 解析工具块显示名称 */
@@ -920,6 +1267,79 @@ const checkMobileView = () => {
   isMobileView.value = window.innerWidth <= 768
 }
 
+const selectedServersDetailed = computed(() => {
+  const selectedSet = new Set(selectedTools.value)
+  const allMap = new Map(mcpServers.value.map((s) => [s.id, s]))
+  const boundMap = new Map(boundMCPServersDetailed.value.map((s) => [s.id, s]))
+  return selectedTools.value
+    .map((id) => boundMap.get(id) || allMap.get(id))
+    .filter((s): s is MCPServer => !!s && selectedSet.has(s.id))
+})
+
+const getServerTools = (server: MCPServer): Array<{ name: string; description?: string }> => {
+  const live = liveServerToolsMap.value[server.id]
+  if (Array.isArray(live) && live.length > 0) return live
+  const raw = server?.config?.tools
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((t: any) => ({
+      name: String(t?.name || '').trim(),
+      description: String(t?.description || '').trim(),
+    }))
+    .filter((t) => !!t.name)
+}
+
+const refreshSelectedServerTools = async () => {
+  if (selectedTools.value.length === 0) {
+    ElMessage.info('请先绑定 MCP Server')
+    return
+  }
+  try {
+    const results = await Promise.all(
+      selectedTools.value.map((id) =>
+        http.get<LiveToolsResponse>(`/mcp/servers/${id}/tools/live`)
+          .then((res) => ({ id, tools: res.tools || [] }))
+          .catch(() => ({ id, tools: [] as Array<{ name: string; description?: string }> }))
+      )
+    )
+    const nextMap: Record<string, Array<{ name: string; description?: string }>> = { ...liveServerToolsMap.value }
+    for (const item of results) {
+      nextMap[item.id] = item.tools
+    }
+    liveServerToolsMap.value = nextMap
+    ElMessage.success('工具列表已刷新')
+  } catch (e) {
+    ElMessage.warning('刷新工具列表失败，请检查 MCP Server 状态')
+  }
+}
+
+const openToolPolicyDialog = async () => {
+  showToolPolicyDialog.value = true
+  await refreshSelectedServerTools()
+}
+
+const ensurePolicyEntry = (serverID: string) => {
+  if (!bindingToolPolicies.value[serverID]) {
+    bindingToolPolicies.value[serverID] = { render_tools: [], llm_tools: [] }
+  }
+  return bindingToolPolicies.value[serverID]
+}
+
+const isToolPolicyChecked = (serverID: string, toolName: string, usage: 'render' | 'llm') => {
+  const policy = bindingToolPolicies.value[serverID]
+  if (!policy) return false
+  const list = usage === 'render' ? policy.render_tools : policy.llm_tools
+  return list.includes(toolName)
+}
+
+const toggleToolPolicy = (serverID: string, toolName: string, usage: 'render' | 'llm', checked: boolean) => {
+  const policy = ensurePolicyEntry(serverID)
+  const list = usage === 'render' ? policy.render_tools : policy.llm_tools
+  const idx = list.indexOf(toolName)
+  if (checked && idx < 0) list.push(toolName)
+  if (!checked && idx >= 0) list.splice(idx, 1)
+}
+
 // 数据
 const loading = ref(true)
 const saving = ref(false)
@@ -927,6 +1347,7 @@ const publishing = ref(false)
 const agent = ref<Agent | null>(null)
 const llmConfigs = ref<LLMConfig[]>([])
 const mcpServers = ref<MCPServer[]>([])
+const boundMCPServersDetailed = ref<MCPServer[]>([])
 const selectedTools = ref<string[]>([])
 const boundToolsCount = computed(() => {
   return selectedTools.value.reduce((sum, id) => {
@@ -938,11 +1359,15 @@ const boundToolsCount = computed(() => {
 // 可调用的 Agent（A2A）
 const availableAgents = ref<Agent[]>([]) // 其他所有 Agent
 const callableAgents = ref<CallableAgentConfig[]>([]) // 当前 Agent 可调用的 Agent
+const promptParams = ref<PromptParamConfig[]>([]) // 提示词参数
 
 // 配置对话框状态
 const showAgentDialog = ref(false)
 const showToolDialog = ref(false)
 const showCapabilityDialog = ref(false)
+const showToolPolicyDialog = ref(false)
+const bindingToolPolicies = ref<Record<string, { render_tools: string[]; llm_tools: string[] }>>({})
+const liveServerToolsMap = ref<Record<string, Array<{ name: string; description?: string }>>>({})
 
 // 能力配置
 interface Capability {
@@ -969,8 +1394,499 @@ const config = reactive({
   llm_config_id: '',
   system_prompt: '',
   enable_thinking: null as boolean | null,  // null=模型默认, true=开启, false=关闭
+  use_vision: true,                         // 是否使用视觉能力（需模型支持），影响是否允许上传图片
   push_notifications: false,                // 是否启用 A2A Push Notification
 })
+const systemPromptInputRef = ref()
+const showPromptAtMenu = ref(false)
+const atTriggerIndex = ref(-1)
+const paramCreateDialogVisible = ref(false)
+const paramCreateForm = reactive({
+  source: 'user',
+  mcp_server_id: '',
+  path: 'message',
+  default: '',
+  tool_name: '',
+})
+const paramCreateToolOptions = ref<string[]>([])
+
+const paramCreatePathOptions = computed(() => {
+  const source = paramCreateForm.source
+  const fromConfigured = promptParams.value
+    .filter((p) => p.source === source && p.path)
+    .map((p) => p.path.trim())
+
+  const baseMap: Record<string, string[]> = {
+    user: ['message', 'input', 'query', 'task'],
+    session: ['id', 'messages', 'messages.last_user', 'metadata.callback_url'],
+    agent: ['id', 'name', 'description'],
+    mcp: ['server_id/tool_name'],
+  }
+
+  const all = [...(baseMap[source] || []), ...fromConfigured]
+  return Array.from(new Set(all)).filter(Boolean)
+})
+const paramCreatePathPlaceholder = computed(() => {
+  if (paramCreateForm.source === 'mcp') return '将自动使用 server_id/tool_name'
+  if (paramCreateForm.source === 'user') return '例如 message / query / task'
+  if (paramCreateForm.source === 'session') return '例如 id / metadata.callback_url'
+  return '例如 id / name / description'
+})
+
+const buildMcpPath = (serverId: string, toolName: string) => {
+  const sid = String(serverId || '').trim()
+  const tn = String(toolName || '').trim()
+  if (!sid || !tn) return ''
+  return `${sid}/${tn}`
+}
+const paramCreateResolvedPath = computed(() => {
+  if (paramCreateForm.source === 'mcp') return buildMcpPath(paramCreateForm.mcp_server_id, paramCreateForm.tool_name)
+  return String(paramCreateForm.path || '').trim()
+})
+
+const loadMcpToolOptionsForParamCreate = async () => {
+  const serverId = String(paramCreateForm.mcp_server_id || '').trim()
+  if (!serverId) {
+    paramCreateToolOptions.value = []
+    return
+  }
+  const live = await http.get<LiveToolsResponse>(`/mcp/servers/${serverId}/tools/live`)
+    .then((res) => res.tools || [])
+    .catch(() => [] as Array<{ name: string; description?: string }>)
+  liveServerToolsMap.value = {
+    ...liveServerToolsMap.value,
+    [serverId]: live,
+  }
+  const renderConfigured = (bindingToolPolicies.value[serverId]?.render_tools || [])
+    .map((n) => String(n || '').trim())
+    .filter(Boolean)
+  if (renderConfigured.length > 0) {
+    paramCreateToolOptions.value = Array.from(new Set(renderConfigured)).sort()
+    return
+  }
+  paramCreateToolOptions.value = Array.from(
+    new Set(live.map((t) => String(t?.name || '').trim()).filter(Boolean))
+  ).sort()
+}
+
+const buildPromptParamKey = (source: string, path: string) => `${source.trim()}:${path.trim()}`
+const promptTokenRegex = /\{\{\s*([a-zA-Z_][\w-]*)\s*:\s*([a-zA-Z0-9_./-]+)(?:\|default=([^}]+))?\s*\}\}/g
+
+const getSystemPromptTextarea = (): HTMLTextAreaElement | null => {
+  const inputComp = systemPromptInputRef.value as any
+  return inputComp?.textarea || inputComp?.$el?.querySelector?.('textarea') || null
+}
+
+const normalizePromptParam = (param: PromptParamConfig): PromptParamConfig => {
+  const source = (param.source || '').trim()
+  const path = (param.path || '').trim()
+  let mcpServerID = (param.mcp_server_id || '').trim()
+  let toolName = (param.tool_name || '').trim()
+  if (source === 'mcp' && path.includes('/')) {
+    const firstSlash = path.indexOf('/')
+    const sid = path.slice(0, firstSlash).trim()
+    const tname = path.slice(firstSlash + 1).trim()
+    if (!mcpServerID && sid) mcpServerID = sid
+    if (!toolName && tname) toolName = tname
+  }
+  return {
+    ...param,
+    source,
+    path,
+    mcp_server_id: mcpServerID,
+    tool_name: toolName,
+    key: buildPromptParamKey(source, path),
+  }
+}
+
+const syncPromptParamsFromSystemPrompt = () => {
+  const text = config.system_prompt || ''
+  const parsed: PromptParamConfig[] = []
+  const seen = new Set<string>()
+
+  let match: RegExpExecArray | null
+  const regex = new RegExp(promptTokenRegex)
+  while ((match = regex.exec(text)) !== null) {
+    const source = (match[1] || '').trim()
+    const path = (match[2] || '').trim()
+    const defaultValue = (match[3] || '').trim()
+    const key = buildPromptParamKey(source, path)
+    if (!source || !path || seen.has(key)) continue
+    seen.add(key)
+    parsed.push({
+      key,
+      source,
+      path,
+      required: !defaultValue,
+      default: defaultValue || '',
+      value: '',
+      tool_name: '',
+      ask_label: '',
+      description: '',
+    })
+  }
+
+  if (parsed.length === 0) {
+    promptParams.value = []
+    return
+  }
+
+  // 保留已有人工配置字段（按 key 合并）
+  const oldMap = new Map(promptParams.value.map((p) => [p.key, p]))
+  promptParams.value = parsed.map((p) => {
+    const old = oldMap.get(p.key)
+    return old ? normalizePromptParam({ ...p, ...old }) : normalizePromptParam(p)
+  })
+}
+
+watch(
+  () => config.system_prompt,
+  () => {
+    syncPromptParamsFromSystemPrompt()
+  }
+)
+watch(
+  () => paramCreateForm.source,
+  (source) => {
+    if (source !== 'mcp') {
+      paramCreateForm.mcp_server_id = ''
+      paramCreateForm.tool_name = ''
+      paramCreateToolOptions.value = []
+      return
+    }
+    if (!paramCreateForm.mcp_server_id && selectedServersDetailed.value.length > 0) {
+      paramCreateForm.mcp_server_id = selectedServersDetailed.value[0].id
+    }
+    if (paramCreateForm.mcp_server_id) {
+      void loadMcpToolOptionsForParamCreate()
+    }
+  }
+)
+watch(
+  () => paramCreateForm.mcp_server_id,
+  () => {
+    paramCreateForm.tool_name = ''
+    if (paramCreateForm.source === 'mcp' && paramCreateForm.mcp_server_id) {
+      void loadMcpToolOptionsForParamCreate()
+    } else {
+      paramCreateToolOptions.value = []
+    }
+  }
+)
+
+const buildTokenString = (source: string, path: string, defaultValue = '') => {
+  const s = (source || '').trim()
+  const p = (path || '').trim()
+  const d = (defaultValue || '').trim()
+  if (!s || !p) return ''
+  return d ? `{{${s}:${p}|default=${d}}}` : `{{${s}:${p}}}`
+}
+
+const paramCreateValidationError = computed(() => {
+  const source = (paramCreateForm.source || '').trim()
+  const path = paramCreateResolvedPath.value
+  if (!source) return '请选择参数来源'
+  if (source === 'mcp' && !(paramCreateForm.mcp_server_id || '').trim()) return '请先选择 MCP Server'
+  if (source === 'mcp' && !(paramCreateForm.tool_name || '').trim()) return 'MCP 参数请绑定工具名'
+  if (!path) return '请填写参数路径'
+  return ''
+})
+const canConfirmCreateParam = computed(() => !paramCreateValidationError.value)
+const paramCreateTokenPreview = computed(() => {
+  const token = buildTokenString(paramCreateForm.source, paramCreateResolvedPath.value, paramCreateForm.default)
+  return token || '{{source:path}}'
+})
+
+const upsertPromptParamFromToken = (source: string, path: string, defaultValue = '') => {
+  const normalized = normalizePromptParam({
+    key: '',
+    source,
+    path,
+    required: !defaultValue.trim(),
+    default: defaultValue.trim(),
+    value: '',
+    mcp_server_id: '',
+    tool_name: '',
+    ask_label: '',
+    description: '',
+  })
+  const idx = promptParams.value.findIndex((p) => normalizePromptParam(p).key === normalized.key)
+  if (idx >= 0) {
+    const current = normalizePromptParam(promptParams.value[idx])
+    promptParams.value[idx] = {
+      ...current,
+      default: current.default || normalized.default,
+      required: current.required && !normalized.default,
+    }
+  } else {
+    promptParams.value.push(normalized)
+  }
+}
+
+const insertTokenToPrompt = async (token: string, replaceAtIndex: number) => {
+  const current = config.system_prompt || ''
+  const textarea = getSystemPromptTextarea()
+
+  if (!textarea) {
+    if (replaceAtIndex >= 0 && replaceAtIndex < current.length) {
+      config.system_prompt = `${current.slice(0, replaceAtIndex)}${token}${current.slice(replaceAtIndex + 1)}`
+    } else {
+      config.system_prompt = current ? `${current}\n${token}` : token
+    }
+  } else {
+    const start = replaceAtIndex >= 0 ? replaceAtIndex : (textarea.selectionStart ?? current.length)
+    const end = replaceAtIndex >= 0 ? replaceAtIndex + 1 : (textarea.selectionEnd ?? start)
+    config.system_prompt = `${current.slice(0, start)}${token}${current.slice(end)}`
+    await nextTick()
+    const pos = start + token.length
+    textarea.focus()
+    textarea.setSelectionRange(pos, pos)
+  }
+}
+
+const handleSystemPromptKeyup = (e: KeyboardEvent) => {
+  const textarea = getSystemPromptTextarea()
+  if (!textarea) return
+
+  if (e.key === 'Escape') {
+    showPromptAtMenu.value = false
+    atTriggerIndex.value = -1
+    return
+  }
+
+  const pos = textarea.selectionStart ?? 0
+  const text = config.system_prompt || ''
+  const prevChar = pos > 0 ? text[pos - 1] : ''
+  if (prevChar === '@') {
+    atTriggerIndex.value = pos - 1
+    showPromptAtMenu.value = true
+  } else if (showPromptAtMenu.value && !text.includes('@')) {
+    showPromptAtMenu.value = false
+    atTriggerIndex.value = -1
+  }
+}
+
+const handleSystemPromptKeydown = (e: KeyboardEvent) => {
+  if (e.key !== 'Backspace') return
+
+  const textarea = getSystemPromptTextarea()
+  if (!textarea) return
+
+  const start = textarea.selectionStart ?? 0
+  const end = textarea.selectionEnd ?? 0
+  if (start !== end || start <= 0) return
+
+  const text = config.system_prompt || ''
+  const regex = new RegExp(promptTokenRegex)
+  let match: RegExpExecArray | null
+  while ((match = regex.exec(text)) !== null) {
+    const token = String(match[0] || '')
+    const tokenStart = match.index
+    const tokenEnd = tokenStart + token.length
+    if (start === tokenEnd || (start > tokenStart && start < tokenEnd)) {
+      textarea.setSelectionRange(tokenStart, tokenEnd)
+      // 让浏览器执行默认 Backspace（删除选区），以保留原生撤回栈。
+      return
+    }
+  }
+}
+
+const openParamCreateDialog = async () => {
+  showPromptAtMenu.value = false
+  paramCreateForm.source = 'user'
+  paramCreateForm.mcp_server_id = ''
+  paramCreateForm.path = 'message'
+  paramCreateForm.default = ''
+  paramCreateForm.tool_name = ''
+  paramCreateToolOptions.value = []
+  paramCreateDialogVisible.value = true
+}
+
+const confirmCreatePromptParam = async () => {
+  if (paramCreateValidationError.value) {
+    ElMessage.warning(paramCreateValidationError.value)
+    return
+  }
+  const source = paramCreateForm.source.trim()
+  const path = paramCreateResolvedPath.value
+  const token = buildTokenString(source, path, paramCreateForm.default)
+  if (!token) return
+
+  await insertTokenToPrompt(token, atTriggerIndex.value)
+
+  upsertPromptParamFromToken(source, path, paramCreateForm.default)
+  if (source === 'mcp' && paramCreateForm.tool_name.trim()) {
+    const key = buildPromptParamKey(source, path)
+    const idx = promptParams.value.findIndex((p) => normalizePromptParam(p).key === key)
+    if (idx >= 0) {
+      promptParams.value[idx] = {
+        ...promptParams.value[idx],
+        mcp_server_id: paramCreateForm.mcp_server_id.trim(),
+        tool_name: paramCreateForm.tool_name.trim(),
+      }
+    }
+  }
+  atTriggerIndex.value = -1
+
+  paramCreateDialogVisible.value = false
+  ElMessage.success('参数已插入到提示词')
+}
+
+const getParamDisplayName = (param: PromptParamConfig) =>
+  param.ask_label?.trim() || `${param.source}:${param.path}`
+
+const renderPromptWithParams = (template: string, params: PromptParamConfig[]) => {
+  const regex = new RegExp(promptTokenRegex)
+  const paramMap = new Map(
+    params.map((p) => {
+      const normalized = normalizePromptParam(p)
+      return [normalized.key, normalized]
+    })
+  )
+  const unresolved = new Set<string>()
+
+  const renderedPrompt = template.replace(regex, (full, sourceRaw, pathRaw, defaultRaw) => {
+    const source = String(sourceRaw || '').trim()
+    const path = String(pathRaw || '').trim()
+    const inlineDefault = String(defaultRaw || '').trim()
+    const key = buildPromptParamKey(source, path)
+    const param = paramMap.get(key)
+
+    const configuredValue = (param?.value || '').trim()
+    const configuredDefault = (param?.default || '').trim()
+    const finalDefault = inlineDefault || configuredDefault
+
+    if (configuredValue) return configuredValue
+    if (finalDefault) return finalDefault
+
+    const required = param ? param.required : true
+    if (required) {
+      unresolved.add(param ? getParamDisplayName(param) : key)
+    }
+    return full
+  })
+
+  return {
+    renderedPrompt,
+    unresolved: Array.from(unresolved),
+  }
+}
+
+const renderResult = computed(() => renderPromptWithParams(config.system_prompt || '', promptParams.value))
+
+const normalizeToolName = (name: string) => (name || '').trim().toLowerCase()
+const normalizeServerID = (id: string) => (id || '').trim().toLowerCase()
+
+const matchToolName = (configuredToolName: string, actualToolName: string) => {
+  const expected = normalizeToolName(configuredToolName)
+  const actual = normalizeToolName(actualToolName)
+  if (!expected) return true
+  if (!actual) return false
+  return actual === expected || actual.endsWith(`/${expected}`) || actual.includes(expected)
+}
+const matchServerID = (configuredServerID: string, actualServerID: string) => {
+  const expected = normalizeServerID(configuredServerID)
+  if (!expected) return true
+  const actual = normalizeServerID(actualServerID)
+  if (!actual) return false
+  return actual === expected
+}
+
+const autoFillMcpParamsFromToolResults = (silent = false) => {
+  // 收集最近工具结果（从新到旧）
+  const toolResults: Array<{ toolName: string; mcpServerId: string; result: string }> = []
+  for (let i = messages.value.length - 1; i >= 0; i--) {
+    const msg = messages.value[i]
+    if (!msg.blocks) continue
+    for (let j = msg.blocks.length - 1; j >= 0; j--) {
+      const b = msg.blocks[j]
+      if (b.type === 'tool' && (b as ToolBlock).status === 'done' && (b as ToolBlock).result) {
+        toolResults.push({
+          toolName: (b as ToolBlock).toolName || '',
+          mcpServerId: (b as ToolBlock).mcpServerId || '',
+          result: (b as ToolBlock).result || '',
+        })
+      }
+    }
+  }
+
+  if (toolResults.length === 0) {
+    if (!silent) ElMessage.info('暂无可用于回填的工具结果')
+    return
+  }
+
+  let filled = 0
+  promptParams.value = promptParams.value.map((param) => {
+    const normalized = normalizePromptParam(param)
+    if (normalized.source !== 'mcp') return normalized
+    if ((normalized.value || '').trim()) return normalized
+
+    for (const tr of toolResults) {
+      if (!matchServerID(normalized.mcp_server_id || '', tr.mcpServerId || '')) continue
+      if (!matchToolName(normalized.tool_name || '', tr.toolName || '')) continue
+      const raw = String(tr.result || '').trim()
+      if (!raw) continue
+      filled++
+      return {
+        ...normalized,
+        // MCP 参数统一注入原始结果，不在前端做结构化解析。
+        value: raw,
+      }
+    }
+    return normalized
+  })
+
+  if (filled > 0) {
+    if (!silent) ElMessage.success(`已自动回填 ${filled} 个 mcp 参数`)
+  } else {
+    if (!silent) ElMessage.info('未在最近工具结果中匹配到可回填值')
+  }
+}
+
+const getUserParamValueFromInput = (path: string, input: string): string => {
+  const normalizedPath = (path || '').trim().toLowerCase()
+  const text = (input || '').trim()
+  if (!text) return ''
+
+  // 通用字段：直接使用整句自然语言
+  if (['message', 'input', 'query', 'task', 'text', 'raw'].includes(normalizedPath)) {
+    return text
+  }
+
+  // 尝试从自然语言中提取结构化片段：key: value 或 key=value
+  const escapedPath = normalizedPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pattern = new RegExp(`${escapedPath}\\s*[:=]\\s*([^,，;；\\n]+)`, 'i')
+  const match = text.match(pattern)
+  if (match && match[1]) {
+    return match[1].trim()
+  }
+  return ''
+}
+
+const autoFillUserParamsFromInput = (input: string, silent = false) => {
+  const text = (input || '').trim()
+  if (!text) return
+
+  let filled = 0
+  promptParams.value = promptParams.value.map((param) => {
+    const normalized = normalizePromptParam(param)
+    if (normalized.source !== 'user') return normalized
+    if ((normalized.value || '').trim()) return normalized
+
+    const extracted = getUserParamValueFromInput(normalized.path, text)
+    if (!extracted) return normalized
+
+    filled++
+    return {
+      ...normalized,
+      value: extracted,
+    }
+  })
+
+  if (!silent && filled > 0) {
+    ElMessage.success(`已从用户输入自动填充 ${filled} 个 user 参数`)
+  }
+}
 
 // 获取当前选中的 LLM 配置
 const selectedLLMConfig = computed(() => {
@@ -1025,6 +1941,51 @@ const inputMessage = ref('')
 const chatLoading = ref(false)
 const chatScrollRef = ref()
 const chatSessionId = ref('')
+
+// 视觉能力：根据所选 LLM 是否支持 vision
+const visionSupported = ref(false)
+const chatAttachments = ref<Array<{ data: string; mime_type: string }>>([])
+
+watch(
+  () => config.llm_config_id,
+  async (id) => {
+    if (!id) {
+      visionSupported.value = false
+      config.use_vision = false
+      chatAttachments.value = []
+      return
+    }
+    try {
+      const res = await agentApi.getModelCapabilities(id)
+      const detailed = (res as any).detailed_capabilities || []
+      visionSupported.value = detailed.some((c: any) => c?.id === 'vision')
+      if (!visionSupported.value) {
+        config.use_vision = false
+        chatAttachments.value = []
+      }
+    } catch {
+      visionSupported.value = false
+      config.use_vision = false
+      chatAttachments.value = []
+    }
+  },
+  { immediate: true }
+)
+
+// 选择聊天图片（转 base64）
+const handleChatImageSelect = (uploadFile: any) => {
+  const file = uploadFile?.raw
+  if (!file || chatAttachments.value.length >= 4) return
+  const reader = new FileReader()
+  reader.onload = () => {
+    const data = (reader.result as string).split(',')[1]
+    if (data) {
+      const mime = file.type || 'image/png'
+      chatAttachments.value.push({ data, mime_type: mime })
+    }
+  }
+  reader.readAsDataURL(file)
+}
 
 // 通过后端 API 创建会话，获取 SessionID
 const ensureSession = async () => {
@@ -1127,12 +2088,13 @@ const loadData = async () => {
   loading.value = true
   try {
     // 并行加载
-    const [agentData, llmData, allAgents, allMCPServers, boundMCPServers] = await Promise.all([
+    const [agentData, llmData, allAgents, allMCPServers, boundMCPServers, bindings] = await Promise.all([
       agentApi.get(agentId),
       llmApi.list(),
       agentApi.list(),
       http.get<MCPServer[]>('/mcp/servers'),
-      http.get<MCPServer[]>(`/mcp/agents/${agentId}/servers`).catch(() => [] as MCPServer[])
+      http.get<MCPServer[]>(`/mcp/agents/${agentId}/servers`).catch(() => [] as MCPServer[]),
+      http.get<MCPBinding[]>(`/mcp/agents/${agentId}/bindings`).catch(() => [] as MCPBinding[])
     ])
     
     agent.value = agentData
@@ -1143,18 +2105,32 @@ const loadData = async () => {
     
     // 加载所有 MCP Server（真实数据）
     mcpServers.value = allMCPServers || []
+    boundMCPServersDetailed.value = boundMCPServers || []
+    liveServerToolsMap.value = {}
     
     // 已绑定的 MCP Server ID 列表
     selectedTools.value = (boundMCPServers || []).map((s: MCPServer) => s.id)
+    const policyMap: Record<string, { render_tools: string[]; llm_tools: string[] }> = {}
+    for (const b of bindings || []) {
+      const cfg = b?.config || {}
+      const tp = cfg?.tool_policies || {}
+      policyMap[b.mcp_server_id] = {
+        render_tools: Array.isArray(tp.render_tools) ? tp.render_tools.map((x: any) => String(x)) : [],
+        llm_tools: Array.isArray(tp.llm_tools) ? tp.llm_tools.map((x: any) => String(x)) : [],
+      }
+    }
+    bindingToolPolicies.value = policyMap
     
     // 填充配置
     if (agentData.config) {
       config.llm_config_id = agentData.config.llm_config_id || ''
       config.system_prompt = agentData.config.system_prompt || ''
       config.enable_thinking = agentData.config.enable_thinking ?? null
+      config.use_vision = agentData.config.use_vision !== false
       config.push_notifications = agentData.config.push_notifications === true
       capabilities.value = agentData.config.capabilities || []
       callableAgents.value = agentData.config.callable_agents || []
+      promptParams.value = (agentData.config.prompt_params || []).map((p: PromptParamConfig) => normalizePromptParam(p))
     }
   } catch (error) {
     ElMessage.error('加载 Agent 配置失败')
@@ -1220,10 +2196,12 @@ const handleSave = async () => {
       system_prompt: config.system_prompt,
       capabilities: capabilities.value,
       callable_agents: callableAgents.value,
+      prompt_params: promptParams.value.map(normalizePromptParam),
     }
     if (thinkingCapability.value.mode !== ThinkingMode.NotSupported) {
       saveConfig.enable_thinking = config.enable_thinking
     }
+    saveConfig.use_vision = config.use_vision
     saveConfig.push_notifications = config.push_notifications
     await agentApi.update(agentId, {
       name: agent.value?.name,
@@ -1251,16 +2229,25 @@ const syncMCPBindings = async () => {
     const currentIds = new Set((currentBindings || []).map((s: MCPServer) => s.id))
     const selectedIds = new Set(selectedTools.value)
 
-    // 需要新增的绑定
-    const toAdd = selectedTools.value.filter(id => !currentIds.has(id))
     // 需要删除的绑定
     const toRemove = [...currentIds].filter(id => !selectedIds.has(id))
 
     // 并行执行绑定和解绑
     const promises: Promise<any>[] = []
-    for (const mcpServerId of toAdd) {
+    for (const mcpServerId of selectedTools.value) {
+      const policy = bindingToolPolicies.value[mcpServerId] || { render_tools: [], llm_tools: [] }
       promises.push(
-        http.post('/mcp/bindings', { agent_id: agentId, mcp_server_id: mcpServerId, enabled: true })
+        http.post('/mcp/bindings', {
+          agent_id: agentId,
+          mcp_server_id: mcpServerId,
+          enabled: true,
+          config: {
+            tool_policies: {
+              render_tools: policy.render_tools,
+              llm_tools: policy.llm_tools,
+            },
+          },
+        })
       )
     }
     for (const mcpServerId of toRemove) {
@@ -1331,8 +2318,12 @@ const toggleTool = (toolId: string) => {
   const index = selectedTools.value.indexOf(toolId)
   if (index > -1) {
     selectedTools.value.splice(index, 1)
+    delete bindingToolPolicies.value[toolId]
   } else {
     selectedTools.value.push(toolId)
+    if (!bindingToolPolicies.value[toolId]) {
+      bindingToolPolicies.value[toolId] = { render_tools: [], llm_tools: [] }
+    }
   }
 }
 
@@ -1583,7 +2574,8 @@ let currentStreamController: AbortController | null = null
 // 发送消息（测试对话 — SSE 流式）
 const sendMessage = async () => {
   const content = inputMessage.value.trim()
-  if (!content || chatLoading.value) return
+  const hasAttachments = config.use_vision && chatAttachments.value.length > 0
+  if ((!content && !hasAttachments) || chatLoading.value) return
 
   if (!config.llm_config_id) {
     ElMessage.warning('请先选择 LLM 配置')
@@ -1593,13 +2585,21 @@ const sendMessage = async () => {
   // 确保会话已创建（首次发消息时调用后端接口）
   await ensureSession()
 
-  // 添加用户消息
+  // 添加用户消息（含附件时补充说明）
+  let displayContent = content || '(图片)'
+  if (hasAttachments && content) {
+    displayContent = `${content} [${chatAttachments.value.length} 张图片]`
+  } else if (hasAttachments) {
+    displayContent = `[${chatAttachments.value.length} 张图片]${content ? ' ' + content : ''}`
+  }
   messages.value.push({
     role: 'user',
-    content,
+    content: displayContent,
     time: new Date().toLocaleTimeString()
   })
   inputMessage.value = ''
+  const attachmentsToSend = [...chatAttachments.value]
+  chatAttachments.value = []
 
   await nextTick()
   scrollToBottom()
@@ -1615,33 +2615,36 @@ const sendMessage = async () => {
   messages.value.push(assistantMsg)
   chatLoading.value = true
 
-  // 构建多轮对话历史：取 messages 中除了最新的 user 和 assistant（还在 streaming 的）之外的所有已完成消息
-  const history: Array<{ role: string; content: string }> = []
-  for (const msg of messages.value) {
-    // 跳过正在流式输出的 assistant 消息（最后一条）
-    if (msg.streaming) continue
-    // 只保留有内容的 user/assistant 消息
-    if ((msg.role === 'user' || msg.role === 'assistant') && msg.content) {
-      history.push({ role: msg.role, content: msg.content })
-    }
-  }
-  // 最后一条 user 消息（刚加入的）不放 history，因为它是当前 message
-  if (history.length > 0 && history[history.length - 1].role === 'user') {
-    history.pop()
-  }
+  // 构建多轮对话历史：包含 tool_calls 与 tool 结果（符合 OpenAI 规范）
+  const history = buildHistoryForApi(messages.value, content)
 
   // 构造测试参数，包含深度思考开关
+  autoFillUserParamsFromInput(content, true)
+  autoFillMcpParamsFromToolResults(true)
+  const render = renderPromptWithParams(config.system_prompt, promptParams.value)
+  if (render.unresolved.length > 0) {
+    ElMessage.info(`检测到未补齐参数：${render.unresolved.join('、')}，将由模型继续追问或调用工具补全`)
+  }
+
   const testPayload: Parameters<typeof agentApi.testStream>[1] = {
-    message: content,
+    message: content || '',
     llm_config_id: config.llm_config_id,
     session_id: chatSessionId.value,
-    system_prompt: config.system_prompt,
+    system_prompt: render.renderedPrompt,
     history: history.length > 0 ? history : undefined,
     callable_agents: callableAgents.value,
+    prompt_params: promptParams.value.map(normalizePromptParam),
   }
   // 仅当模型支持思考时，传入 enable_thinking
   if (thinkingCapability.value.mode !== ThinkingMode.NotSupported) {
     testPayload.enable_thinking = thinkingEnabled.value
+  }
+  // 视觉：根据配置控制 fetch_media 与提示词；附件仅在有内容时传入
+  if (visionSupported.value) {
+    testPayload.use_vision = config.use_vision
+    if (config.use_vision && attachmentsToSend.length > 0) {
+      testPayload.attachments = attachmentsToSend
+    }
   }
 
   // 启动思考计时器
@@ -1711,6 +2714,7 @@ const sendMessage = async () => {
         blocks.push({
           type: 'tool',
           toolName: event.data.tool_name || '',
+          mcpServerId: event.data.mcp_server_id || event.data.server_id || '',
           toolId: event.data.tool_id,
           arguments: event.data.arguments,
           agentId: event.data.agent_id,
@@ -1721,38 +2725,75 @@ const sendMessage = async () => {
           parentSpanId: event.data.parent_span_id,
         } as ToolBlock)
       }
-      // ===== tool_result: 工具调用完成 =====
+      // ===== tool_result: 工具调用完成（优先按 tool_id 精确匹配，避免 create_plan 等一直显示执行中） =====
       else if (event.type === 'tool_result') {
+        const toolId = event.data.tool_id
+        const toolName = event.data.tool_name
         for (let i = blocks.length - 1; i >= 0; i--) {
           const b = blocks[i]
-          if (b.type === 'tool' && (b as ToolBlock).status === 'calling') {
-            ;(b as ToolBlock).status = 'done'
-            ;(b as ToolBlock).result = event.data.content
-            ;(b as ToolBlock).durationMs = event.data.duration_ms
+          if (b.type !== 'tool' || (b as ToolBlock).status !== 'calling') continue
+          const tb = b as ToolBlock
+          const match = (toolId && tb.toolId === toolId) || (toolName && tb.toolName === toolName) || (!toolId && !toolName)
+          if (match) {
+            tb.status = 'done'
+            tb.result = event.data.content
+            tb.durationMs = event.data.duration_ms
             break
           }
         }
       }
-      // ===== tool_error: 工具调用失败 =====
+      // ===== tool_error: 工具调用失败（同样按 tool_id 精确匹配） =====
       else if (event.type === 'tool_error') {
+        const toolId = event.data.tool_id
+        const toolName = event.data.tool_name
         for (let i = blocks.length - 1; i >= 0; i--) {
           const b = blocks[i]
-          if (b.type === 'tool' && (b as ToolBlock).status === 'calling') {
-            ;(b as ToolBlock).status = 'error'
-            ;(b as ToolBlock).error = event.data.error
-            ;(b as ToolBlock).durationMs = event.data.duration_ms
+          if (b.type !== 'tool' || (b as ToolBlock).status !== 'calling') continue
+          const tb = b as ToolBlock
+          const match = (toolId && tb.toolId === toolId) || (toolName && tb.toolName === toolName) || (!toolId && !toolName)
+          if (match) {
+            tb.status = 'error'
+            tb.error = event.data.error
+            tb.durationMs = event.data.duration_ms
             break
           }
         }
       }
-      // ===== conclusion: 最终结论（非流式 LLM 场景） =====
+      // ===== missing_params: 渲染阶段缺参（硬阻断） =====
+      else if (event.type === 'missing_params') {
+        endStreamingThinkingBlock(blocks)
+        endStreamingContentBlock(blocks)
+        const text = event.data?.content || event.data?.ask_message || '请先补充必要参数后再继续。'
+        assistantMsg.content = text
+        blocks.push({
+          type: 'content',
+          content: text,
+          streaming: false,
+        } as ContentBlock)
+      }
+      // ===== intermediate: 中间步骤结果（ReAct 步骤摘要，有 Content+ToolCalls 时） =====
+      else if (event.type === 'intermediate') {
+        endStreamingThinkingBlock(blocks)
+        endStreamingContentBlock(blocks)
+        const content = event.data.content || ''
+        if (content) {
+          assistantMsg.content += (assistantMsg.content ? '\n\n' : '') + content
+          blocks.push({
+            type: 'intermediate',
+            content,
+          } as IntermediateBlock)
+        }
+      }
+      // ===== conclusion: 最终结论（plan-execute 合成阶段等） =====
       else if (event.type === 'conclusion') {
         endStreamingThinkingBlock(blocks)
-        if (!assistantMsg.content) {
-          assistantMsg.content = event.data.content || ''
+        endStreamingContentBlock(blocks)
+        const content = event.data.content || ''
+        if (content) {
+          assistantMsg.content += (assistantMsg.content ? '\n\n' : '') + content
           blocks.push({
             type: 'content',
-            content: event.data.content || '',
+            content,
             streaming: false,
           } as ContentBlock)
         }
@@ -1801,6 +2842,8 @@ const sendMessage = async () => {
           }
         } else if (block.type === 'content') {
           ;(block as ContentBlock).streaming = false
+        } else if (block.type === 'tool' && (block as ToolBlock).status === 'calling') {
+          ;(block as ToolBlock).status = 'done'
         }
       }
       assistantMsg.streaming = false
@@ -1854,10 +2897,9 @@ onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibilityChange)
 })
 
-// 从 keep-alive 缓存激活时刷新 LLM 配置并恢复轮询
+// 从 keep-alive 缓存激活时重新加载全部数据并恢复轮询
 onActivated(() => {
-  refreshLLMConfigs()
-  pollAgentStatus() // 立即刷新一次状态
+  loadData()
   startStatusPolling()
 })
 
@@ -2442,6 +3484,28 @@ onUnmounted(() => {
   opacity: 0;
 }
 
+/* ===== 中间步骤结果块（ReAct） ===== */
+.intermediate-block {
+  margin-bottom: 12px;
+  padding: 12px 16px;
+  background: #f0fdf4;
+  border: 1px solid #86efac;
+  border-radius: 8px;
+}
+
+.intermediate-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #166534;
+  margin-bottom: 6px;
+}
+
+.intermediate-content {
+  font-size: 14px;
+  line-height: 1.8;
+  color: #1f2937;
+}
+
 /* ===== 内容块 ===== */
 .content-block {
   font-size: 14px;
@@ -2467,11 +3531,47 @@ onUnmounted(() => {
   border-top: 1px solid #e4e7ed;
 }
 
-.chat-input :deep(.el-input-group__append) {
-  padding: 0;
+.chat-input-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
 }
 
-.chat-input :deep(.el-input-group__append .el-button) {
+.chat-input-toolbar .attachment-count {
+  font-size: 12px;
+  color: #909399;
+}
+
+.chat-input :deep(.el-input-group__append) {
+  padding: 0;
+  display: flex;
+}
+
+.chat-input-append {
+  display: flex;
+  align-items: stretch;
+}
+
+.chat-input-append .append-icon-btn {
+  margin: 0;
+  padding: 0 12px;
+  border: none;
+  border-right: 1px solid var(--el-border-color);
+  border-radius: 0;
+  color: var(--el-text-color-regular);
+}
+
+.chat-input-append .append-icon-btn:hover {
+  color: var(--el-color-primary);
+}
+
+.chat-input-append .append-clear-btn:hover {
+  color: var(--el-color-danger);
+}
+
+.chat-input :deep(.el-input-group__append .el-button--primary) {
   border-radius: 0 4px 4px 0;
   margin: 0;
 }
@@ -2726,6 +3826,122 @@ onUnmounted(() => {
 .selection-summary:hover {
   border-color: #409eff;
   background: #f0f7ff;
+}
+
+.prompt-params-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.system-prompt-editor {
+  position: relative;
+}
+
+.prompt-at-menu {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  min-width: 140px;
+  background: #fff;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  z-index: 30;
+}
+
+.prompt-at-menu-item {
+  padding: 10px 12px;
+  font-size: 13px;
+  color: #303133;
+  cursor: pointer;
+}
+
+.prompt-at-menu-item:hover {
+  background: #f5f7fa;
+}
+
+.prompt-param-card {
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  padding: 12px;
+  background: #fafbfc;
+}
+
+.prompt-param-footer {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.prompt-param-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.prompt-param-meta {
+  font-size: 12px;
+  color: #909399;
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.tool-policy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.tool-policy-server {
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  padding: 12px;
+  background: #fafbfc;
+}
+
+.tool-policy-server-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.tool-policy-server-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: #303133;
+}
+
+.tool-policy-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tool-policy-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border: 1px solid #ebeef5;
+  border-radius: 6px;
+  background: #fff;
+}
+
+.tool-policy-item-name {
+  font-size: 13px;
+  color: #303133;
+}
+
+.tool-policy-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
 }
 
 .summary-content {
