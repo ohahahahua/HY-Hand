@@ -297,6 +297,16 @@ func getString(m map[string]interface{}, key string) string {
 	return ""
 }
 
+func getBool(m map[string]interface{}, key string) bool {
+	if m == nil {
+		return false
+	}
+	if v, ok := m[key].(bool); ok {
+		return v
+	}
+	return false
+}
+
 // MarkAgentStopped 标记 Agent 为已停止（用于心跳超时回调）
 func (s *Service) MarkAgentStopped(agentID string) {
 	s.logger.Info("Marking agent as stopped due to heartbeat timeout: %s", agentID)
@@ -342,45 +352,55 @@ func (s *Service) ListAgentContainers(ctx context.Context) ([]container.AgentCon
 	return s.containerManager.ListAgentContainers(ctx)
 }
 
-// AutoStartSystemAgents 自动启动所有系统 Agent
-// 在服务启动后异步调用，让系统 Agent 自动上线。
+// AutoStartSystemAgents 自动启动系统 Agent 及开启 auto_start_on_boot 的普通 Agent
+// 在服务启动后异步调用，让这些 Agent 自动上线。
 // reconcileAgentsOnStartup 已将不健康的 Agent 标记为 stopped，本函数负责重新启动它们。
 func (s *Service) AutoStartSystemAgents(ctx context.Context) {
 	// 等待一小段时间，让 Docker 清理完旧容器、让其他服务就绪
 	time.Sleep(3 * time.Second)
 
-	var systemAgents []models.Agent
-	if err := s.db.Where("is_system = ?", true).Find(&systemAgents).Error; err != nil {
-		s.logger.Warn("Failed to query system agents for auto-start: %v", err)
+	var allAgents []models.Agent
+	if err := s.db.Find(&allAgents).Error; err != nil {
+		s.logger.Warn("Failed to query agents for auto-start: %v", err)
 		return
 	}
 
-	if len(systemAgents) == 0 {
-		s.logger.Info("No system agents found for auto-start")
+	var toStart []models.Agent
+	for _, agent := range allAgents {
+		// 系统 Agent 或 config.auto_start_on_boot = true 的普通 Agent
+		if agent.IsSystem {
+			toStart = append(toStart, agent)
+		} else if getBool(agent.Config, "auto_start_on_boot") {
+			toStart = append(toStart, agent)
+		}
+	}
+
+	if len(toStart) == 0 {
+		s.logger.Info("No agents found for auto-start")
 		return
 	}
 
-	s.logger.Info("Auto-starting %d system agent(s)...", len(systemAgents))
+	s.logger.Info("Auto-starting %d agent(s) (system + auto_start_on_boot)...", len(toStart))
 
-	for _, agent := range systemAgents {
+	for _, agent := range toStart {
 		// 已经在运行的跳过
 		if agent.Status == "running" {
-			s.logger.Info("System agent %s (%s) is already running, skipping", agent.Name, agent.ID)
+			s.logger.Info("Agent %s (%s) is already running, skipping", agent.Name, agent.ID)
 			continue
 		}
 
-		// 检查是否配置了 LLM（没有 LLM 配置的系统 Agent 无法正常工作，跳过）
+		// 检查是否配置了 LLM（没有 LLM 配置的 Agent 无法正常工作，跳过）
 		llmConfigID := getString(agent.Config, "llm_config_id")
 		if llmConfigID == "" {
-			s.logger.Warn("System agent %s (%s) has no LLM config, skipping auto-start", agent.Name, agent.ID)
+			s.logger.Warn("Agent %s (%s) has no LLM config, skipping auto-start", agent.Name, agent.ID)
 			continue
 		}
 
-		s.logger.Info("Auto-starting system agent: %s (%s)", agent.Name, agent.ID)
+		s.logger.Info("Auto-starting agent: %s (%s)", agent.Name, agent.ID)
 		if err := s.StartAgent(ctx, agent.ID); err != nil {
-			s.logger.Error("Failed to auto-start system agent %s: %v", agent.ID, err)
+			s.logger.Error("Failed to auto-start agent %s: %v", agent.ID, err)
 		} else {
-			s.logger.Info("System agent %s auto-started successfully", agent.ID)
+			s.logger.Info("Agent %s auto-started successfully", agent.ID)
 		}
 	}
 }

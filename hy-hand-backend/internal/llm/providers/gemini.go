@@ -108,8 +108,12 @@ func buildGenaiParts(msg llm.Message) []*genai.Part {
 		for _, p := range msg.ContentParts {
 			if p.Type == "text" && p.Text != "" {
 				parts = append(parts, &genai.Part{Text: p.Text})
-			} else if p.Type == "image_url" && p.ImageURL != "" {
-				mime, data := parseDataURL(p.ImageURL)
+			} else if (p.Type == "image_url" && p.ImageURL != "") || (p.Type == "video_url" && p.VideoURL != "") {
+				url := p.ImageURL
+				if url == "" {
+					url = p.VideoURL
+				}
+				mime, data := parseDataURL(url)
 				if mime != "" && len(data) > 0 {
 					parts = append(parts, &genai.Part{
 						InlineData: &genai.Blob{MIMEType: mime, Data: data},

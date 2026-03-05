@@ -465,6 +465,13 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 		VisionSupported:     visionSupported && req.UseVision, // use_vision=false 时按「仅文本」：不加 fetch_media、不注入 vision 提示词
 		FetchMediaProxyURL:  fetchMediaProxyURL,
 	}
+	// DashScope 大文件上传：qwen/custom(dashscope) 时传入 APIKey+Model，用于 >7MB 文件上传 OSS
+	if llmCfg, cfgErr := h.llmService.GetConfig(req.LLMConfigID); cfgErr == nil && llmCfg != nil && visionSupported &&
+		(llmCfg.Provider == "qwen" || (llmCfg.Provider == "custom" && strings.Contains(strings.ToLower(llmCfg.BaseURL), "dashscope"))) {
+		cfg.FetchMediaDashScopeAPIKey = llmCfg.APIKey
+		cfg.FetchMediaDashScopeModel = llmCfg.Model
+		log.Printf("[agent_handler] fetch_media DashScope 已注入 apiKey=%v model=%s", llmCfg.APIKey != "", llmCfg.Model)
+	}
 
 	// 视觉附件：use_vision 且有 attachments 时注入
 	if req.UseVision && len(req.Attachments) > 0 {

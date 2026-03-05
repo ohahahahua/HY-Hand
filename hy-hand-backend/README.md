@@ -1,6 +1,6 @@
 # HY-Hand Backend
 
-基于多 Agent 协作的 Dify 工作流自动生成系统 - 后端服务
+基于多 Agent 协作的智能体应用平台 - 后端服务
 
 ## 技术栈
 

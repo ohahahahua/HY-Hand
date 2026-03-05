@@ -5,14 +5,16 @@ import (
 	"encoding/json"
 )
 
-// ContentPart 多模态消息内容单元（文本或图片）
+// ContentPart 多模态消息内容单元（文本、图片或视频）
 // [做什么] 支持 vision 模型的消息格式，Content 与 ContentParts 二选一
-// [关键逻辑] ContentParts 非空时 provider 按 OpenAI/Gemini 规范构建 content 数组
-// [陷阱提示] ImageURL 为 data:image/xxx;base64,xxx 或 https:// 格式
+// [关键逻辑] ContentParts 非空时 provider 按 OpenAI/Gemini 规范构建 content 数组；Qwen 要求视频用 video_url 且携带 fps
+// [陷阱提示] ImageURL/VideoURL 为 data:xxx;base64,xxx 或 https:// 格式；视频 FPS>0 时传给 DashScope，否则默认 2
 type ContentPart struct {
-	Type     string `json:"type"`               // "text", "image_url"
+	Type     string `json:"type"`               // "text", "image_url", "video_url"
 	Text     string `json:"text,omitempty"`    // type=text 时使用
-	ImageURL string `json:"image_url,omitempty"` // type=image_url 时使用，data URL 或 https URL
+	ImageURL string `json:"image_url,omitempty"` // type=image_url 时使用
+	VideoURL string `json:"video_url,omitempty"` // type=video_url 时使用（Qwen/Gemini 视频理解）
+	FPS      int    `json:"fps,omitempty"`      // video_url 时抽帧频率：每隔 1/FPS 秒取一帧，0 时 provider 用默认值 2
 }
 
 // Message LLM 消息

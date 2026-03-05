@@ -3,7 +3,7 @@
 ## 项目概述
 
 **项目名称**：HY-Hand  
-**项目描述**：基于多 Agent 协作的 Dify 工作流自动生成系统
+**项目描述**：基于多 Agent 协作的智能体应用平台
 
 ## 项目结构
 
@@ -78,4 +78,3 @@ npm run dev
 
 - [A2A Protocol 官方文档](https://a2a-protocol.org/)
 - [Agent SDK Go](https://github.com/pontus-devoteam/agent-sdk-go)
-- [Dify 文档](https://docs.dify.ai/)

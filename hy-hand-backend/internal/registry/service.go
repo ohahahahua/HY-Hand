@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -50,6 +51,15 @@ func NewService(logger logger.Logger) *Service {
 	if traefikConfigPath == "" {
 		traefikConfigPath = "/etc/traefik/dynamic/agents.json"
 	}
+
+	// 心跳超时：Agent 超过此时长未发送心跳则从 Registry 移除并标记下线
+	// 默认 120 秒（Agent 每 15 秒发一次，允许约 8 次缺失），过短会导致频繁误下线
+	heartbeatTimeout := 120 * time.Second
+	if v := os.Getenv("REGISTRY_HEARTBEAT_TIMEOUT"); v != "" {
+		if sec, err := strconv.Atoi(v); err == nil && sec > 0 {
+			heartbeatTimeout = time.Duration(sec) * time.Second
+		}
+	}
 	
 	return &Service{
 		agents:           make(map[string]*AgentEntry),
@@ -57,7 +67,7 @@ func NewService(logger logger.Logger) *Service {
 		logger:           logger,
 		stopCh:           make(chan struct{}),
 		cleanupInterval:  30 * time.Second,
-		heartbeatTimeout: 60 * time.Second,
+		heartbeatTimeout: heartbeatTimeout,
 		traefikSync:      NewTraefikSync(traefikConfigPath, logger),
 	}
 }
@@ -69,7 +79,7 @@ func (s *Service) SetAgentExpiredCallback(callback AgentExpiredCallback) {
 
 // Start 启动 Registry
 func (s *Service) Start(ctx context.Context) error {
-	s.logger.Info("Starting Registry service")
+	s.logger.Info("Starting Registry service (heartbeat_timeout=%v)", s.heartbeatTimeout)
 	
 	// 启动清理协程
 	go s.cleanupLoop()

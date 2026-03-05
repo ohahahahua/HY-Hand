@@ -154,8 +154,17 @@ func main() {
 		}
 	}
 
-	// 创建业务处理器
-	handler := NewAgentMessageHandler(agentID, config.Name, llmClient, llmConfigInfo, config.Config, apiBaseURL, log, config.MCPServers, monitoringService)
+	// DashScope 大文件上传：qwen/custom(dashscope) 时传入
+	var dashScopeAPIKey, dashScopeModel string
+	if config.LLMConfig != nil {
+		prov := config.LLMConfig.Provider
+		baseURL := strings.ToLower(config.LLMConfig.BaseURL)
+		if prov == "qwen" || (prov == "custom" && strings.Contains(baseURL, "dashscope")) {
+			dashScopeAPIKey = config.LLMConfig.APIKey
+			dashScopeModel = config.LLMConfig.Model
+		}
+	}
+	handler := NewAgentMessageHandler(agentID, config.Name, llmClient, llmConfigInfo, config.Config, apiBaseURL, log, config.MCPServers, monitoringService, dashScopeAPIKey, dashScopeModel)
 
 	// 创建 A2A 适配器
 	executor := a2apkg.NewAgentExecutorAdapter(handler, log)
@@ -717,24 +726,28 @@ type AgentMessageHandler struct {
 	logger            logger.Logger
 	callableAgents    []chat.CallableAgent
 	mcpClients        map[string]*mcp.MCPClient // serverURL -> initialized MCP client
-	mcpTools          []chat.MCPToolRef         // 所有可用的 MCP 工具
-	monitoringService *monitoring.Service       // 可选：监控服务（用于持久化调用链）
+	mcpTools                  []chat.MCPToolRef         // 所有可用的 MCP 工具
+	monitoringService         *monitoring.Service       // 可选：监控服务（用于持久化调用链）
+	fetchMediaDashScopeAPIKey string                   // DashScope 大文件上传用
+	fetchMediaDashScopeModel  string
 }
 
 // NewAgentMessageHandler 创建业务处理器
-func NewAgentMessageHandler(id, name string, llmClient llm.Client, llmConfigInfo *chat.LLMConfigInfo, config map[string]interface{}, apiBaseURL string, log logger.Logger, mcpServers []MCPServerBootstrap, monSvc *monitoring.Service) *AgentMessageHandler {
+func NewAgentMessageHandler(id, name string, llmClient llm.Client, llmConfigInfo *chat.LLMConfigInfo, config map[string]interface{}, apiBaseURL string, log logger.Logger, mcpServers []MCPServerBootstrap, monSvc *monitoring.Service, dashScopeAPIKey, dashScopeModel string) *AgentMessageHandler {
 	h := &AgentMessageHandler{
-		agentID:           id,
-		agentName:         name,
-		llmClient:         llmClient,
-		llmConfigInfo:     llmConfigInfo,
-		config:            config,
-		apiBaseURL:        apiBaseURL,
-		logger:            log,
-		callableAgents:    chat.ParseCallableAgentsFromConfig(config),
-		mcpClients:        make(map[string]*mcp.MCPClient),
-		mcpTools:          []chat.MCPToolRef{},
-		monitoringService: monSvc,
+		agentID:                   id,
+		agentName:                 name,
+		llmClient:                 llmClient,
+		llmConfigInfo:             llmConfigInfo,
+		config:                    config,
+		apiBaseURL:                apiBaseURL,
+		logger:                    log,
+		callableAgents:            chat.ParseCallableAgentsFromConfig(config),
+		mcpClients:                make(map[string]*mcp.MCPClient),
+		mcpTools:                  []chat.MCPToolRef{},
+		monitoringService:         monSvc,
+		fetchMediaDashScopeAPIKey: dashScopeAPIKey,
+		fetchMediaDashScopeModel:  dashScopeModel,
 	}
 
 	// 初始化 MCP 工具
@@ -852,6 +865,16 @@ func (h *AgentMessageHandler) BuildChatConfigWithSystemPrompt(history []llm.Mess
 		enableThinking = &et
 	}
 
+	// 上下文总结：max_context_tokens（-1=禁用, 0=默认32000, >0=自定义）, keep_recent_messages（默认14）
+	maxContextTokens := 0
+	if mct, ok := h.config["max_context_tokens"].(float64); ok {
+		maxContextTokens = int(mct)
+	}
+	keepRecentMessages := 0
+	if krm, ok := h.config["keep_recent_messages"].(float64); ok && krm > 0 {
+		keepRecentMessages = int(krm)
+	}
+
 	visionSupported := false
 	fetchMediaProxyURL := ""
 	if h.llmConfigInfo != nil {
@@ -866,20 +889,24 @@ func (h *AgentMessageHandler) BuildChatConfigWithSystemPrompt(history []llm.Mess
 	}
 
 	cfg := &chat.ChatConfig{
-		LLMClient:          h.llmClient,
-		LLMConfigInfo:      h.llmConfigInfo,
-		SystemPrompt:       systemPrompt,
-		History:            history,
-		CallableAgents:     h.callableAgents,
-		PromptParams:       chat.ParsePromptParamsFromConfig(h.config),
-		CallAgentFn:        h.callAgent,
-		Logger:             h.logger,
-		MaxIterations:      maxIterations,
-		MonitoringService:  h.monitoringService,
-		AgentID:            h.agentID,
-		EnableThinking:     enableThinking,
-		VisionSupported:    visionSupported,
-		FetchMediaProxyURL: fetchMediaProxyURL,
+		LLMClient:           h.llmClient,
+		LLMConfigInfo:       h.llmConfigInfo,
+		SystemPrompt:        systemPrompt,
+		History:             history,
+		CallableAgents:      h.callableAgents,
+		PromptParams:        chat.ParsePromptParamsFromConfig(h.config),
+		CallAgentFn:         h.callAgent,
+		Logger:              h.logger,
+		MaxIterations:       maxIterations,
+		MonitoringService:   h.monitoringService,
+		AgentID:             h.agentID,
+		EnableThinking:      enableThinking,
+		VisionSupported:            visionSupported,
+		FetchMediaProxyURL:         fetchMediaProxyURL,
+		FetchMediaDashScopeAPIKey:  h.fetchMediaDashScopeAPIKey,
+		FetchMediaDashScopeModel:   h.fetchMediaDashScopeModel,
+		MaxContextTokens:           maxContextTokens,
+		KeepRecentMessages:         keepRecentMessages,
 	}
 
 	// 注入 MCP 工具（如果有绑定的 MCP Server）

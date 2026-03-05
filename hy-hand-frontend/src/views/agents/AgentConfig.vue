@@ -179,6 +179,25 @@
                     </div>
                   </div>
                 </el-form-item>
+
+                <!-- 重启时自动上线（仅非系统 Agent 显示） -->
+                <el-form-item v-if="!agent?.is_system" class="thinking-toggle-item">
+                  <template #label>
+                    <div class="thinking-label">
+                      <span>重启时自动上线</span>
+                    </div>
+                  </template>
+                  <div class="thinking-control">
+                    <el-switch
+                      v-model="config.auto_start_on_boot"
+                      active-text="开启"
+                      inactive-text="关闭"
+                    />
+                    <div class="form-tip" style="margin-top: 4px;">
+                      开启后 API 服务每次重启时会自动启动该 Agent，与系统 Agent 行为一致
+                    </div>
+                  </div>
+                </el-form-item>
               </el-form>
             </div>
 
@@ -477,6 +496,10 @@
                         </div>
                         <transition name="tool-expand">
                           <div class="tool-detail" v-show="(block as ToolBlock).expanded">
+                            <div v-if="(block as ToolBlock).arguments?.trim()" class="tool-params-content">
+                              <div class="tool-params-label">调用参数</div>
+                              <pre class="tool-params-value">{{ formatToolArguments((block as ToolBlock).arguments || '') }}</pre>
+                            </div>
                             <div v-if="(block as ToolBlock).result" class="tool-result-content">
                               <MarkdownRenderer :content="(block as ToolBlock).result || ''" />
                             </div>
@@ -511,52 +534,54 @@
         </div>
 
         <div class="chat-input">
-          <el-input
-            v-model="inputMessage"
-            placeholder="输入消息进行测试..."
-            @keyup.enter="sendMessage"
-            :disabled="chatLoading"
-          >
-            <template #append>
-              <div class="chat-input-append">
-                <el-upload
-                  v-if="visionSupported && config.use_vision"
-                  :auto-upload="false"
-                  :show-file-list="false"
-                  accept="image/png,image/jpeg,image/webp,image/gif"
-                  :limit="4"
-                  :on-change="(f: any) => handleChatImageSelect(f)"
-                >
-                  <el-button
-                    class="append-icon-btn"
-                    :disabled="chatLoading"
-                    title="添加图片"
-                  >
-                    <el-badge :value="chatAttachments.length || undefined" :hidden="chatAttachments.length === 0" :max="9">
-                      <el-icon><Link /></el-icon>
-                    </el-badge>
-                  </el-button>
-                </el-upload>
+          <div class="chat-input-wrapper">
+            <el-input
+              v-model="inputMessage"
+              type="textarea"
+              :autosize="{ minRows: 2, maxRows: 6 }"
+              placeholder="输入消息进行测试...（Enter 发送，Shift+Enter 换行）"
+              :disabled="chatLoading"
+              class="chat-input-textarea"
+              @keydown.enter="(e: KeyboardEvent) => { if (!e.shiftKey) { e.preventDefault(); sendMessage(); } }"
+            />
+            <div class="chat-input-actions">
+              <el-upload
+                v-if="visionSupported && config.use_vision"
+                :auto-upload="false"
+                :show-file-list="false"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                :limit="4"
+                :on-change="(f: any) => handleChatImageSelect(f)"
+              >
                 <el-button
-                  v-if="visionSupported && config.use_vision && chatAttachments.length > 0"
-                  class="append-icon-btn append-clear-btn"
+                  class="append-icon-btn"
                   :disabled="chatLoading"
-                  title="清空附件"
-                  @click="chatAttachments = []"
+                  title="添加图片"
                 >
-                  <el-icon><CircleClose /></el-icon>
+                  <el-badge :value="chatAttachments.length || undefined" :hidden="chatAttachments.length === 0" :max="9">
+                    <el-icon><Link /></el-icon>
+                  </el-badge>
                 </el-button>
-                <el-button
-                  type="primary"
-                  @click="sendMessage"
-                  :loading="chatLoading"
-                  :disabled="!inputMessage.trim() && chatAttachments.length === 0"
-                >
-                  <el-icon><Promotion /></el-icon>
-                </el-button>
-              </div>
-            </template>
-          </el-input>
+              </el-upload>
+              <el-button
+                v-if="visionSupported && config.use_vision && chatAttachments.length > 0"
+                class="append-icon-btn append-clear-btn"
+                :disabled="chatLoading"
+                title="清空附件"
+                @click="chatAttachments = []"
+              >
+                <el-icon><CircleClose /></el-icon>
+              </el-button>
+              <el-button
+                type="primary"
+                @click="sendMessage"
+                :loading="chatLoading"
+                :disabled="!inputMessage.trim() && chatAttachments.length === 0"
+              >
+                <el-icon><Promotion /></el-icon>
+              </el-button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -1077,6 +1102,7 @@ interface ThinkingBlock {
 interface ToolBlock {
   type: 'tool'
   toolName: string
+  toolCallContent?: string  // 工具调用时的展示文案（如 fetch_media 的「正在查看 <url>」）
   mcpServerId?: string
   toolId?: string
   arguments?: string
@@ -1205,7 +1231,19 @@ const buildHistoryForApi = (msgs: ChatMessage[], _currentMessageContent: string)
 }
 
 /** 解析工具块显示名称 */
+/** 格式化工具参数为可读 JSON（带缩进） */
+const formatToolArguments = (args: string | undefined): string => {
+  if (!args || !args.trim()) return ''
+  try {
+    const parsed = JSON.parse(args)
+    return JSON.stringify(parsed, null, 2)
+  } catch {
+    return args
+  }
+}
+
 const resolveToolBlockName = (block: ToolBlock): string => {
+  if (block.toolCallContent && block.toolCallContent.trim()) return block.toolCallContent
   if (block.toolName) return block.toolName
   if (block.agentId) return resolveAgentName(block.agentId) || block.agentId
   return '未知工具'
@@ -1396,6 +1434,7 @@ const config = reactive({
   enable_thinking: null as boolean | null,  // null=模型默认, true=开启, false=关闭
   use_vision: true,                         // 是否使用视觉能力（需模型支持），影响是否允许上传图片
   push_notifications: false,                // 是否启用 A2A Push Notification
+  auto_start_on_boot: false,                // 是否在 API 重启时自动上线（仅普通 Agent）
 })
 const systemPromptInputRef = ref()
 const showPromptAtMenu = ref(false)
@@ -2128,6 +2167,7 @@ const loadData = async () => {
       config.enable_thinking = agentData.config.enable_thinking ?? null
       config.use_vision = agentData.config.use_vision !== false
       config.push_notifications = agentData.config.push_notifications === true
+      config.auto_start_on_boot = agentData.config.auto_start_on_boot === true
       capabilities.value = agentData.config.capabilities || []
       callableAgents.value = agentData.config.callable_agents || []
       promptParams.value = (agentData.config.prompt_params || []).map((p: PromptParamConfig) => normalizePromptParam(p))
@@ -2203,6 +2243,9 @@ const handleSave = async () => {
     }
     saveConfig.use_vision = config.use_vision
     saveConfig.push_notifications = config.push_notifications
+    if (!agent.value?.is_system) {
+      saveConfig.auto_start_on_boot = config.auto_start_on_boot === true
+    }
     await agentApi.update(agentId, {
       name: agent.value?.name,
       description: agent.value?.description,
@@ -2714,6 +2757,7 @@ const sendMessage = async () => {
         blocks.push({
           type: 'tool',
           toolName: event.data.tool_name || '',
+          toolCallContent: event.data.content || '',
           mcpServerId: event.data.mcp_server_id || event.data.server_id || '',
           toolId: event.data.tool_id,
           arguments: event.data.arguments,
@@ -2810,9 +2854,9 @@ const sendMessage = async () => {
         }
       }
 
-      // 触发响应式更新
+      // 触发响应式更新（智能滚动：用户已滚上去阅读时不强制拉回底部）
       messages.value = [...messages.value]
-      nextTick(() => scrollToBottom())
+      nextTick(() => scrollToBottomIfNear())
     },
     // onError
     (error) => {
@@ -2850,7 +2894,7 @@ const sendMessage = async () => {
       chatLoading.value = false
       currentStreamController = null
       messages.value = [...messages.value]
-      nextTick(() => scrollToBottom())
+      nextTick(() => scrollToBottomIfNear())
 
       // 流式结束后自动保存对话到后端
       saveMessages()
@@ -2865,11 +2909,25 @@ const clearMessages = () => {
   chatSessionId.value = '' // 重置，下次发消息时会创建新会话
 }
 
-// 滚动到底部
+// 滚动到底部（强制）
 const scrollToBottom = () => {
   if (chatScrollRef.value) {
     const scrollbar = chatScrollRef.value
     scrollbar.setScrollTop(scrollbar.wrapRef.scrollHeight)
+  }
+}
+
+// 智能滚动：仅当用户已在底部附近时才滚动，避免打断用户阅读上方内容
+const NEAR_BOTTOM_THRESHOLD = 120
+const scrollToBottomIfNear = () => {
+  if (!chatScrollRef.value) return
+  const scrollbar = chatScrollRef.value
+  const wrap = scrollbar.wrapRef
+  if (!wrap) return
+  const { scrollTop, scrollHeight, clientHeight } = wrap
+  const nearBottom = scrollTop + clientHeight >= scrollHeight - NEAR_BOTTOM_THRESHOLD
+  if (nearBottom) {
+    scrollbar.setScrollTop(scrollHeight)
   }
 }
 
@@ -3445,6 +3503,31 @@ onUnmounted(() => {
   border-top: 1px solid #e4e7ed;
 }
 
+.tool-params-content {
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.tool-params-label {
+  font-weight: 600;
+  color: #6b7280;
+  margin-bottom: 4px;
+}
+
+.tool-params-value {
+  margin: 0;
+  padding: 8px 10px;
+  background: #f4f4f5;
+  border-radius: 6px;
+  font-family: 'SF Mono', 'Monaco', 'Menlo', monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #374151;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .tool-result-content {
   padding-top: 10px;
   font-size: 13px;
@@ -3531,6 +3614,57 @@ onUnmounted(() => {
   border-top: 1px solid #e4e7ed;
 }
 
+.chat-input-wrapper {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  border: 1px solid var(--el-border-color);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.chat-input-textarea {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-input-textarea :deep(.el-textarea__inner) {
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.chat-input-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 12px;
+  border-left: 1px solid var(--el-border-color);
+  background: var(--el-fill-color-blank);
+}
+
+.chat-input-actions .append-icon-btn {
+  margin: 0;
+  padding: 0 12px;
+  border: none;
+  border-radius: 4px;
+  color: var(--el-text-color-regular);
+}
+
+.chat-input-actions .append-icon-btn:hover {
+  color: var(--el-color-primary);
+}
+
+.chat-input-actions .append-clear-btn:hover {
+  color: var(--el-color-danger);
+}
+
+.chat-input-actions .el-button--primary {
+  border-radius: 4px;
+}
+
 .chat-input-toolbar {
   display: flex;
   align-items: center;
@@ -3542,38 +3676,6 @@ onUnmounted(() => {
 .chat-input-toolbar .attachment-count {
   font-size: 12px;
   color: #909399;
-}
-
-.chat-input :deep(.el-input-group__append) {
-  padding: 0;
-  display: flex;
-}
-
-.chat-input-append {
-  display: flex;
-  align-items: stretch;
-}
-
-.chat-input-append .append-icon-btn {
-  margin: 0;
-  padding: 0 12px;
-  border: none;
-  border-right: 1px solid var(--el-border-color);
-  border-radius: 0;
-  color: var(--el-text-color-regular);
-}
-
-.chat-input-append .append-icon-btn:hover {
-  color: var(--el-color-primary);
-}
-
-.chat-input-append .append-clear-btn:hover {
-  color: var(--el-color-danger);
-}
-
-.chat-input :deep(.el-input-group__append .el-button--primary) {
-  border-radius: 0 4px 4px 0;
-  margin: 0;
 }
 
 /* 能力列表样式 */

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 
@@ -128,6 +129,7 @@ func (c *OpenAIClient) StreamChat(ctx context.Context, messages []llm.Message, o
 }
 
 // buildOpenAIContent 构建 content 字段：纯文本或多模态数组
+// [关键逻辑] Qwen 要求视频用 type=video_url，图片用 image_url，否则模型可能直接停
 func buildOpenAIContent(msg llm.Message) interface{} {
 	if len(msg.ContentParts) > 0 {
 		parts := make([]map[string]interface{}, 0, len(msg.ContentParts))
@@ -136,9 +138,19 @@ func buildOpenAIContent(msg llm.Message) interface{} {
 				parts = append(parts, map[string]interface{}{"type": "text", "text": p.Text})
 			} else if p.Type == "image_url" && p.ImageURL != "" {
 				parts = append(parts, map[string]interface{}{
-					"type": "image_url",
+					"type":      "image_url",
 					"image_url": map[string]string{"url": p.ImageURL},
 				})
+			} else if p.Type == "video_url" && p.VideoURL != "" {
+				// DashScope 视觉 API 要求 video_url 同层级携带 fps（抽帧频率，1/fps 秒一帧）
+				vm := map[string]interface{}{"url": p.VideoURL}
+				part := map[string]interface{}{"type": "video_url", "video_url": vm}
+				if p.FPS > 0 {
+					part["fps"] = p.FPS
+				} else {
+					part["fps"] = 2
+				}
+				parts = append(parts, part)
 			}
 		}
 		if len(parts) > 0 {
@@ -152,8 +164,22 @@ func buildOpenAIContent(msg llm.Message) interface{} {
 func (c *OpenAIClient) ChatWithTools(ctx context.Context, messages []llm.Message, tools []llm.Tool, options *llm.Options) (*llm.Response, error) {
 	// 转换消息格式（处理 tool 消息、多模态 content）
 	apiMessages := make([]map[string]interface{}, 0, len(messages))
-	for _, msg := range messages {
+	for i, msg := range messages {
 		content := buildOpenAIContent(msg)
+		// 调试日志：含 ContentParts 时打印即将发送的多模态结构
+		if len(msg.ContentParts) > 0 {
+			var desc []string
+			for _, p := range msg.ContentParts {
+				if p.Type == "text" {
+					desc = append(desc, fmt.Sprintf("text(len=%d)", len(p.Text)))
+				} else if p.Type == "image_url" {
+					desc = append(desc, fmt.Sprintf("image_url(len=%d)", len(p.ImageURL)))
+				} else if p.Type == "video_url" {
+					desc = append(desc, fmt.Sprintf("video_url(len=%d fps=%d)", len(p.VideoURL), p.FPS))
+				}
+			}
+			log.Printf("[OpenAI ChatWithTools] msg[%d] role=%s ContentParts: %v", i, msg.Role, desc)
+		}
 		apiMsg := map[string]interface{}{
 			"role":    msg.Role,
 			"content": content,
@@ -238,6 +264,7 @@ func (c *OpenAIClient) ChatWithTools(ctx context.Context, messages []llm.Message
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
+		log.Printf("[OpenAI ChatWithTools] API 错误 status=%d body=%s", resp.StatusCode, string(body))
 		return nil, fmt.Errorf("OpenAI API error: %s", string(body))
 	}
 
@@ -248,7 +275,15 @@ func (c *OpenAIClient) ChatWithTools(ctx context.Context, messages []llm.Message
 	}
 
 	if len(apiResp.Choices) == 0 {
+		log.Printf("[OpenAI ChatWithTools] 响应无 choices model=%s", c.getModel(options))
 		return nil, fmt.Errorf("no choices in response")
+	}
+	content := apiResp.Choices[0].Message.Content
+	finishReason := apiResp.Choices[0].FinishReason
+	log.Printf("[OpenAI ChatWithTools] 响应 model=%s contentLen=%d finish_reason=%s tool_calls=%d",
+		c.getModel(options), len(content), finishReason, len(apiResp.Choices[0].Message.ToolCalls))
+	if len(content) == 0 && len(apiResp.Choices[0].Message.ToolCalls) == 0 {
+		log.Printf("[OpenAI ChatWithTools] 响应内容为空且无 tool_calls，可能为 vision 解析异常或模型直接停")
 	}
 
 	// 转换 tool_calls
@@ -292,8 +327,21 @@ func (c *OpenAIClient) SupportsTools() bool {
 func (c *OpenAIClient) ChatWithToolsStream(ctx context.Context, messages []llm.Message, tools []llm.Tool, options *llm.Options, callbacks *llm.StreamCallbacks) (*llm.Response, error) {
 	// 转换消息格式（与 ChatWithTools 相同）
 	apiMessages := make([]map[string]interface{}, 0, len(messages))
-	for _, msg := range messages {
+	for i, msg := range messages {
 		content := buildOpenAIContent(msg)
+		if len(msg.ContentParts) > 0 {
+			var desc []string
+			for _, p := range msg.ContentParts {
+				if p.Type == "text" {
+					desc = append(desc, fmt.Sprintf("text(len=%d)", len(p.Text)))
+				} else if p.Type == "image_url" {
+					desc = append(desc, fmt.Sprintf("image_url(len=%d)", len(p.ImageURL)))
+				} else if p.Type == "video_url" {
+					desc = append(desc, fmt.Sprintf("video_url(len=%d fps=%d)", len(p.VideoURL), p.FPS))
+				}
+			}
+			log.Printf("[OpenAI ChatWithToolsStream] msg[%d] role=%s ContentParts: %v", i, msg.Role, desc)
+		}
 		apiMsg := map[string]interface{}{
 			"role":    msg.Role,
 			"content": content,
