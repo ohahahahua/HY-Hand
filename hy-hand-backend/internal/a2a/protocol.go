@@ -299,6 +299,7 @@ type SDKAgentCapabilities struct {
 }
 
 // ToInternalAgentCard 转换为内部 AgentCard
+// [关键逻辑] 将 SDK 的 capabilities.pushNotifications 写入 Metadata，供 buildCallAgentFn 校验
 func (r *SDKAgentCardRequest) ToInternalAgentCard() *AgentCard {
 	agentID := extractAgentIDFromURL(r.URL)
 
@@ -310,6 +311,11 @@ func (r *SDKAgentCardRequest) ToInternalAgentCard() *AgentCard {
 		}
 	}
 
+	metadata := make(map[string]interface{})
+	if r.Capabilities.PushNotifications {
+		metadata["push_notifications"] = true
+	}
+
 	return &AgentCard{
 		ID:           agentID,
 		Name:         r.Name,
@@ -319,5 +325,6 @@ func (r *SDKAgentCardRequest) ToInternalAgentCard() *AgentCard {
 		Capabilities: capabilities,
 		Status:       "running",
 		Endpoint:     r.URL,
+		Metadata:     metadata,
 	}
 }

@@ -90,12 +90,18 @@ type ToolCapableClient interface {
 }
 
 // StreamCallbacks 流式回调集合
-// [做什么] 将内容 token 和思考 token 分离回调，支持前端实时渲染思考过程
-// [关键逻辑] OnToken 推送正文内容，OnThinking 推送模型推理过程（如 DeepSeek reasoning_content）
-// [陷阱提示] 回调可能为 nil，调用前需检查；两个回调按模型输出的自然顺序触发
+// [做什么] 思考、对话、工具调用的开始/结束信号均由 LLM API 流提供
+// [关键逻辑] OnThinking/OnThinkingDone：思考开始/结束
+// [关键逻辑] OnToken：内容 token，首个 OnToken 即对话开始
+// [关键逻辑] OnToolCallStart：LLM 开始输出某个 tool_call 的首个 delta 时触发（用于立即结束思考并显示「正在调用」）
+// [关键逻辑] OnToolCallArguments：tool_call 的 arguments 每收到增量时触发，用于流式向前端推送参数内容
+// [陷阱提示] 回调可能为 nil，调用前需检查
 type StreamCallbacks struct {
-	OnToken    func(token string) // 内容 token 回调（逐 token 推送正文）
-	OnThinking func(token string) // 思考 token 回调（逐 token 推送推理过程）
+	OnToken             func(token string)   // 内容 token 回调（逐 token 推送正文）
+	OnThinking          func(token string)   // 思考 token 回调（逐 token 推送推理过程）
+	OnThinkingDone      func()              // 思考结束（thinking→content/tool_calls 时由 LLM 层触发，仅当有思考内容时）
+	OnToolCallStart     func(tc ToolCall)    // 工具调用开始输出（收到该 tool 的首个 delta 时，可能为部分信息）
+	OnToolCallArguments func(toolID string, arguments string) // tool_call 参数增量，每收到新 chunk 时推送累积的完整 arguments
 }
 
 // StreamToolCapableClient 支持流式 + 工具调用的 LLM 客户端

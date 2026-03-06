@@ -39,7 +39,7 @@ type dashScopePolicyResponse struct {
 }
 
 // UploadToDashScopeOSS 将媒体文件上传至 DashScope 临时 OSS，返回可被视觉模型拉取的 URL
-// 用于大文件（>7MB）场景，规避 data-uri 10MB 限制；单文件上限约 100MB
+// 统一媒体处理流程：无论大小均上传 OSS；单文件上限约 100MB
 func UploadToDashScopeOSS(ctx context.Context, apiKey, model string, body []byte, mimeType string, lg logger.Logger) (fileURL string, err error) {
 	if lg != nil {
 		lg.Info("[dashscope_upload] 开始 model=%s bodyLen=%d mime=%s", model, len(body), mimeType)
@@ -105,6 +105,10 @@ func UploadToDashScopeOSS(ctx context.Context, apiKey, model string, body []byte
 	if err := json.Unmarshal(policyBody, &policyResp); err != nil {
 		return "", fmt.Errorf("parse policy: %w", err)
 	}
+	// 检查 API 层错误（HTTP 200 时可能仍返回 code 表示失败）
+	if policyResp.Code != "" && policyResp.Code != "200" && policyResp.Code != "0" {
+		return "", fmt.Errorf("getPolicy API error code=%s message=%s", policyResp.Code, policyResp.Message)
+	}
 	if policyResp.Data.UploadHost == "" || policyResp.Data.UploadDir == "" {
 		if lg != nil {
 			lg.Warn("[dashscope_upload] policy 响应异常 upload_host=%q upload_dir=%q raw=%s", policyResp.Data.UploadHost, policyResp.Data.UploadDir, string(policyBody))
@@ -114,7 +118,7 @@ func UploadToDashScopeOSS(ctx context.Context, apiKey, model string, body []byte
 		return "", fmt.Errorf("invalid policy response: upload_host or upload_dir empty")
 	}
 	if lg != nil {
-		lg.Info("[dashscope_upload] getPolicy 成功 upload_host=%s upload_dir=%s maxFileSizeMB=%d", policyResp.Data.UploadHost, policyResp.Data.UploadDir, policyResp.Data.MaxFileSizeMB)
+		lg.Info("[dashscope_upload] getPolicy 成功 upload_host=%s upload_dir=%s maxFileSizeMB=%d x_oss_object_acl=%q", policyResp.Data.UploadHost, policyResp.Data.UploadDir, policyResp.Data.MaxFileSizeMB, policyResp.Data.XOSSObjectACL)
 	}
 	if policyResp.Data.MaxFileSizeMB > 0 && len(body) > policyResp.Data.MaxFileSizeMB*1024*1024 {
 		return "", fmt.Errorf("file too large: %d bytes, max %dMB", len(body), policyResp.Data.MaxFileSizeMB)
@@ -129,8 +133,15 @@ func UploadToDashScopeOSS(ctx context.Context, apiKey, model string, body []byte
 	_ = w.WriteField("Signature", policyResp.Data.Signature)
 	_ = w.WriteField("policy", policyResp.Data.Policy)
 	_ = w.WriteField("key", key)
-	_ = w.WriteField("x-oss-object-acl", policyResp.Data.XOSSObjectACL)
-	_ = w.WriteField("x-oss-forbid-overwrite", policyResp.Data.XOSSForbidOverwrite)
+	// x-oss-object-acl: 严格使用 policy 返回值；对象为私有，调用时需用 oss:// 且加 X-DashScope-OssResourceResolve: enable
+	if policyResp.Data.XOSSObjectACL != "" {
+		_ = w.WriteField("x-oss-object-acl", policyResp.Data.XOSSObjectACL)
+	} else {
+		_ = w.WriteField("x-oss-object-acl", "private")
+	}
+	if policyResp.Data.XOSSForbidOverwrite != "" {
+		_ = w.WriteField("x-oss-forbid-overwrite", policyResp.Data.XOSSForbidOverwrite)
+	}
 	_ = w.WriteField("success_action_status", "200")
 	part, err := w.CreateFormFile("file", path.Base(filename))
 	if err != nil {
@@ -147,8 +158,16 @@ func UploadToDashScopeOSS(ctx context.Context, apiKey, model string, body []byte
 		return "", fmt.Errorf("create upload request: %w", err)
 	}
 	uploadReq.Header.Set("Content-Type", w.FormDataContentType())
+	aclVal := policyResp.Data.XOSSObjectACL
+	if aclVal == "" {
+		aclVal = "private"
+	}
+	forbidVal := policyResp.Data.XOSSForbidOverwrite
+	if forbidVal == "" {
+		forbidVal = "(空)"
+	}
 	if lg != nil {
-		lg.Info("[dashscope_upload] OSS 上传 POST %s key=%s bodySize=%d", uploadURL, key, buf.Len())
+		lg.Info("[dashscope_upload] OSS 上传 POST %s key=%s bodySize=%d x-oss-object-acl=%q x-oss-forbid-overwrite=%s success_action_status=200", uploadURL, key, buf.Len(), aclVal, forbidVal)
 	}
 	uploadResp, err := client.Do(uploadReq)
 	if err != nil {
@@ -169,7 +188,8 @@ func UploadToDashScopeOSS(ctx context.Context, apiKey, model string, body []byte
 		}
 		return "", fmt.Errorf("OSS upload failed status=%d body=%s", uploadResp.StatusCode, string(uploadBody))
 	}
-	fileURL = strings.TrimSuffix(uploadURL, "/") + "/" + key
+	// 官方要求：返回 oss://key，调用时需在 Header 加 X-DashScope-OssResourceResolve: enable
+	fileURL = "oss://" + key
 	if lg != nil {
 		lg.Info("[dashscope_upload] 上传成功 fileURL=%s", fileURL)
 	}

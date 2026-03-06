@@ -196,12 +196,14 @@ func NewA2AServer(config *AgentConfig, executor a2asrv.AgentExecutor, log logger
 	// 构建 Handler 选项
 	var handlerOpts []a2asrv.RequestHandlerOption
 
-	// 如果启用 Push Notification，注入 PushConfigStore 和 PushSender
+	// 如果启用 Push Notification，注入 PushConfigStore 和 LoggingPushSender（失败时输出 method/url/body 便于排查）
 	if config.PushNotifications {
 		pushStore := push.NewInMemoryStore()
-		pushSender := push.NewHTTPPushSender(nil) // 默认 30s 超时
+		pushSender := NewLoggingPushSender(log)
 		handlerOpts = append(handlerOpts, a2asrv.WithPushNotifications(pushStore, pushSender))
-		log.Info("A2A Server: Push Notifications enabled for agent %s", config.ID)
+		log.Info("A2A Server: 被调方 Push 已启用 agent=%s，收到带 PushConfig 的请求时会向 callback_url 推送状态", config.ID)
+	} else {
+		log.Info("A2A Server: 被调方 Push 未启用 agent=%s，收到带 PushConfig 的请求将返回 ErrPushNotificationNotSupported", config.ID)
 	}
 
 	// 创建请求处理器
@@ -295,14 +297,17 @@ const (
 )
 
 // NewA2AClient 创建 A2A 客户端
-func NewA2AClient(ctx context.Context, agentURL string, log logger.Logger) (*A2AClient, error) {
-	// 创建客户端（使用 JSON-RPC 传输）
-	client, err := a2aclient.NewFromEndpoints(ctx, []a2a.AgentInterface{
-		{
-			URL:       agentURL,
-			Transport: a2a.TransportProtocolJSONRPC,
-		},
-	})
+// useNonBlocking 为 true 时设置 Config.Polling=true，使 SDK 使用 Blocking=false 发送，服务端在首个事件即返回
+func NewA2AClient(ctx context.Context, agentURL string, log logger.Logger, useNonBlocking bool) (*A2AClient, error) {
+	endpoints := []a2a.AgentInterface{{
+		URL:       agentURL,
+		Transport: a2a.TransportProtocolJSONRPC,
+	}}
+	var opts []a2aclient.FactoryOption
+	if useNonBlocking {
+		opts = append(opts, a2aclient.WithConfig(a2aclient.Config{Polling: true}))
+	}
+	client, err := a2aclient.NewFromEndpoints(ctx, endpoints, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create A2A client: %w", err)
 	}
@@ -359,7 +364,15 @@ func (c *A2AClient) SendMessage(ctx context.Context, message string) (string, er
 // SendMessageOptions 发送消息的可选配置
 type SendMessageOptions struct {
 	PushConfig *a2a.PushConfig // 可选：Push Notification 回调配置
+	Blocking   *bool           // 可选：false 时服务端立即返回首个事件
+	Poll       *bool           // 可选：block=false 时，true=轮询直到完成，false=仅发起不轮询
 }
+
+// 非阻塞模式轮询间隔与超时
+const (
+	PollInterval = 1500 * time.Millisecond
+	PollTimeout  = 5 * time.Minute
+)
 
 // SendMessageMultiTurn 发送消息给远程 Agent（支持多轮，带重试）
 // taskID/contextID 为空则开始新对话，非空则续轮
@@ -409,12 +422,19 @@ func (c *A2AClient) SendMessageMultiTurn(ctx context.Context, message string, ta
 		if len(metadata) > 0 {
 			params.Metadata = metadata
 		}
-		// 注入 PushConfig（从 session metadata 获取的回调 URL）
-		if len(opts) > 0 && opts[0] != nil && opts[0].PushConfig != nil {
-			params.Config = &a2a.MessageSendConfig{
-				PushConfig: opts[0].PushConfig,
+		// 注入 PushConfig / Blocking
+		if len(opts) > 0 && opts[0] != nil {
+			if opts[0].PushConfig != nil || opts[0].Blocking != nil {
+				params.Config = &a2a.MessageSendConfig{}
+				if opts[0].PushConfig != nil {
+					params.Config.PushConfig = opts[0].PushConfig
+					c.logger.Info("A2A Client: injecting PushConfig (url=%s)", opts[0].PushConfig.URL)
+				}
+				if opts[0].Blocking != nil {
+					params.Config.Blocking = opts[0].Blocking
+					c.logger.Info("A2A Client: Blocking=%v", *opts[0].Blocking)
+				}
 			}
-			c.logger.Info("A2A Client: injecting PushConfig (url=%s)", opts[0].PushConfig.URL)
 		}
 
 		result, err := c.client.SendMessage(ctx, params)
@@ -425,6 +445,40 @@ func (c *A2AClient) SendMessageMultiTurn(ctx context.Context, message string, ta
 		}
 
 		c.logger.Info("A2A Client: message sent successfully on attempt %d", attempt+1)
+
+		// 非阻塞模式：若需轮询且 Task 未到终端状态，轮询 GetTask 直到完成
+		useBlocking := len(opts) == 0 || opts[0] == nil || opts[0].Blocking == nil || *opts[0].Blocking
+		usePoll := true
+		if !useBlocking && opts[0] != nil {
+			if opts[0].Poll != nil {
+				usePoll = *opts[0].Poll
+			}
+			if opts[0].Poll != nil {
+				c.logger.Info("A2A Client: non-blocking, poll=%v -> usePoll=%v", *opts[0].Poll, usePoll)
+			} else {
+				c.logger.Info("A2A Client: non-blocking, Poll=nil -> usePoll=true (default)")
+			}
+		}
+		if !useBlocking && usePoll {
+			if task, ok := result.(*a2a.Task); ok && task != nil && task.ID != "" && !task.Status.State.Terminal() {
+				c.logger.Info("A2A Client: non-blocking mode, polling GetTask until terminal (taskID=%s)", task.ID)
+				task, err = c.pollTaskUntilTerminal(ctx, task.ID)
+				if err != nil {
+					return nil, err
+				}
+				return extractSendResult(task), nil
+			}
+		}
+		if !useBlocking && !usePoll {
+			// 仅发起不轮询：若无文本则返回成功提示
+			sr := extractSendResult(result)
+			if sr.Text == "" && sr.TaskID != "" {
+				sr.Text = "调用已成功发起，任务ID: " + string(sr.TaskID)
+			} else if sr.Text == "" {
+				sr.Text = "调用已成功发起"
+			}
+			return sr, nil
+		}
 		return extractSendResult(result), nil
 	}
 
@@ -434,6 +488,39 @@ func (c *A2AClient) SendMessageMultiTurn(ctx context.Context, message string, ta
 // Close 关闭客户端
 func (c *A2AClient) Close() error {
 	return c.client.Destroy()
+}
+
+// pollTaskUntilTerminal 轮询 GetTask 直到 Task 到达终端状态
+func (c *A2AClient) pollTaskUntilTerminal(ctx context.Context, taskID a2a.TaskID) (*a2a.Task, error) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(PollTimeout)
+	} else if t := time.Now().Add(PollTimeout); t.Before(deadline) {
+		deadline = t
+	}
+	ticker := time.NewTicker(PollInterval)
+	defer ticker.Stop()
+	for {
+		task, err := c.client.GetTask(ctx, &a2a.TaskQueryParams{ID: taskID})
+		if err != nil {
+			return nil, fmt.Errorf("GetTask failed (taskID=%s): %w", taskID, err)
+		}
+		if task == nil {
+			return nil, fmt.Errorf("GetTask returned nil (taskID=%s)", taskID)
+		}
+		if task.Status.State.Terminal() {
+			c.logger.Info("A2A Client: task reached terminal state %s", task.Status.State)
+			return task, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("poll timeout waiting for task %s (last state=%s)", taskID, task.Status.State)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("context canceled while polling task %s: %w", taskID, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 // extractSendResult 从响应中提取文本和 Task 信息

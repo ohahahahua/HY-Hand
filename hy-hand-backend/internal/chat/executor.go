@@ -22,13 +22,13 @@ import (
 
 // Step 统一的执行步骤（思考链 / 任务链）
 type Step struct {
-	Type         string                 `json:"type"`                // "understanding", "tool_call", "tool_result", "tool_error", "llm_call"
+	Type         string                 `json:"type"`                // "understanding", "thinking_done", "tool_call", "tool_result", "tool_error", "llm_call"
 	Content      string                 `json:"content,omitempty"`   // 文本内容
 	AgentID      string                 `json:"agent_id,omitempty"`  // 相关 Agent ID
 	ToolName     string                 `json:"tool_name,omitempty"` // 工具名称
 	MCPServerID  string                 `json:"mcp_server_id,omitempty"`
 	ToolID       string                 `json:"tool_id,omitempty"`   // 工具调用 ID
-	Arguments    string                 `json:"arguments,omitempty"` // 工具参数 (JSON)
+	Arguments    string                 `json:"arguments"`          // 工具参数 (JSON)，始终发送便于前端展示
 	Error        string                 `json:"error,omitempty"`     // 错误信息
 	Metadata     map[string]interface{} `json:"metadata,omitempty"`  // 扩展元数据
 	Timestamp    time.Time              `json:"timestamp"`
@@ -45,10 +45,14 @@ type ChatResult struct {
 }
 
 // CallableAgent 可调用的 Agent 信息
+// [做什么] 定义可被 call_agent 调用的 Agent 及调用行为
+// [关键逻辑] Block=true 同步阻塞；Block=false 时：Poll=true 轮询直到完成，Poll=false 仅发起不轮询
 type CallableAgent struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description"`
+	Block       *bool  `json:"block,omitempty"` //  true=同步阻塞（默认）, false=非阻塞
+	Poll        *bool  `json:"poll,omitempty"` //  block=false 时有效：true=轮询直到完成（默认）, false=仅发起不轮询
 }
 
 // CallAgentFunc 调用其他 Agent 的函数签名
@@ -135,6 +139,11 @@ type ChatConfig struct {
 	// 上下文总结：超过 MaxContextTokens 时自动压缩历史
 	MaxContextTokens   int // 触发总结的 token 阈值，0 表示不限制
 	KeepRecentMessages int // 保留最近 N 条消息不压缩，默认 14（约 7 轮）
+
+	// DisableStreaming 禁用 LLM 流式调用，改为一次性返回
+	// 为 true 时使用 ChatWithTools 而非 ChatWithToolsStream，可避免 tool_call arguments 流式传输过慢
+	// 代价：思考、内容、工具开始信号均不再逐 token 推送，用户需等待完整响应
+	DisableStreaming bool
 }
 
 // LLMConfigInfo LLM 配置摘要信息（仅用于日志打印）
@@ -408,6 +417,8 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 		for _, att := range cfg.UserAttachments {
 			if att.Type == "image_url" && att.ImageURL != "" {
 				parts = append(parts, att)
+			} else if att.Type == "video_url" && att.VideoURL != "" {
+				parts = append(parts, att)
 			}
 		}
 		if len(parts) > 0 {
@@ -481,23 +492,38 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 			var err error
 			var thinkingStreamed bool // 标记思考过程是否已通过流式逐 token 推送
 
-			// 如果支持流式且设置了 OnStep，走流式路径（逐 token 推送）
-			if streamClient, ok2 := cfg.LLMClient.(llm.StreamToolCapableClient); ok2 && cfg.OnStep != nil {
+			// 如果支持流式且设置了 OnStep 且未禁用流式，走流式路径
+			if streamClient, ok2 := cfg.LLMClient.(llm.StreamToolCapableClient); ok2 && cfg.OnStep != nil && !cfg.DisableStreaming {
 				thinkingStreamed = true // 标记思考过程已通过流式推送，避免后续重复发送
 				response, err = monitorLLMCall(messages, func() (*llm.Response, error) {
 					return callWithRetry(ctx, log, "ChatWithToolsStream", func() (*llm.Response, error) {
 						return streamClient.ChatWithToolsStream(ctx, messages, tools, &llm.Options{EnableThinking: cfg.EnableThinking}, &llm.StreamCallbacks{
 							OnToken: func(token string) {
+								emitStep(Step{Type: "token", Content: token, Timestamp: time.Now()})
+							},
+							OnThinking: func(token string) {
+								emitStep(Step{Type: "thinking", Content: token, Timestamp: time.Now()})
+							},
+							OnThinkingDone: func() {
+								emitStep(Step{Type: "thinking_done", Timestamp: time.Now()})
+							},
+							OnToolCallStart: func(tc llm.ToolCall) {
+								if log != nil {
+									log.Info("[OnToolCallStart] name=%s tool_id=%s arguments=%s", tc.Name, tc.ID, tc.Arguments)
+								}
 								emitStep(Step{
-									Type:      "token",
-									Content:   token,
+									Type:      "tool_call",
+									ToolName:  tc.Name,
+									ToolID:    tc.ID,
+									Arguments: tc.Arguments,
 									Timestamp: time.Now(),
 								})
 							},
-							OnThinking: func(token string) {
+							OnToolCallArguments: func(toolID string, arguments string) {
 								emitStep(Step{
-									Type:      "thinking",
-									Content:   token,
+									Type:      "tool_call",
+									ToolID:    toolID,
+									Arguments: arguments,
 									Timestamp: time.Now(),
 								})
 							},
@@ -552,6 +578,14 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 					if fallbackErr == nil && len(fallbackResp.ToolCalls) == 0 && strings.TrimSpace(fallbackResp.Message.Content) != "" {
 						finalContent = strings.TrimSpace(fallbackResp.Message.Content)
 						emitStep(Step{Type: "conclusion", Content: finalContent, Timestamp: time.Now()})
+					} else if fallbackErr != nil {
+						// 兜底失败：返回用户可理解的错误（如媒体 URL 无法被云端拉取）
+						errMsg := fallbackErr.Error()
+						if strings.Contains(strings.ToLower(errMsg), "failed to download multimodal content") {
+							errMsg = "云端无法拉取媒体内容（可能为内网 URL 或需鉴权）。请确保媒体链接公网可访问，或配置 DashScope API Key 以通过 OSS 上传。"
+						}
+						endTaskMonitoring("failed", nil, fallbackErr)
+						return nil, fmt.Errorf("%s", errMsg)
 					}
 				}
 				// 流式下内容已通过 OnToken 推送，不再重复 emit conclusion 导致重复
@@ -589,13 +623,12 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 
 			// create_plan 特例：若唯一的工具调用是 create_plan，进入 plan-execute 模式
 			if len(response.ToolCalls) == 1 && response.ToolCalls[0].Name == "create_plan" {
-				var planArgs struct {
-					Steps []string `json:"steps"`
-				}
-				if err := response.ToolCalls[0].ParseArguments(&planArgs); err == nil && len(planArgs.Steps) > 0 {
-					emitStep(Step{Type: "tool_call", ToolName: "create_plan", ToolID: response.ToolCalls[0].ID, Arguments: response.ToolCalls[0].Arguments, Timestamp: time.Now()})
+				planSteps := parseCreatePlanSteps(response.ToolCalls[0], log)
+				if len(planSteps) > 0 {
+					// 非流式或未收到 OnToolCallStart 时补发 tool_call
+					emitStep(Step{Type: "tool_call", ToolName: "create_plan", ToolID: response.ToolCalls[0].ID, Arguments: response.ToolCalls[0].Arguments, Content: "计划执行中", Timestamp: time.Now()})
 					streamClientForPlan, _ := cfg.LLMClient.(llm.StreamToolCapableClient)
-					planResult, planErr := runPlanExecute(ctx, cfg, messages, tools, planArgs.Steps, mcpToolMap, emitStep, log, monitorLLMCall, callWithRetry, monitorToolCall, response.ToolCalls[0].ID, streamClientForPlan)
+					planResult, planErr := runPlanExecute(ctx, cfg, messages, tools, planSteps, mcpToolMap, emitStep, log, monitorLLMCall, callWithRetry, monitorToolCall, response.ToolCalls[0].ID, streamClientForPlan)
 					if planErr != nil {
 						if log != nil {
 							log.Error("runPlanExecute failed: %v", planErr)
@@ -611,11 +644,21 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 				}
 			}
 
+			// 非流式路径：有思考内容时先发 thinking_done
+			if !thinkingStreamed && response.ThinkingProcess != "" && len(response.ToolCalls) > 0 {
+				emitStep(Step{Type: "thinking_done", Timestamp: time.Now()})
+			}
 			// 执行每个 tool_call（支持 call_agent + fetch_media + MCP 工具）
+			if log != nil && len(response.ToolCalls) > 0 {
+				log.Info("[tool_call] 进入工具执行循环，共 %d 个工具", len(response.ToolCalls))
+			}
 			var fetchedMediaParts []llm.ContentPart
-			for _, tc := range response.ToolCalls {
+			for i, tc := range response.ToolCalls {
 				var toolResult string
 				var step Step
+				if log != nil {
+					log.Info("[tool_call] 开始处理 #%d name=%s tool_id=%s", i+1, tc.Name, tc.ID)
+				}
 
 				if tc.Name == "create_plan" {
 					toolResult = "create_plan 需作为唯一工具调用使用；请重新规划后仅调用 create_plan"
@@ -631,14 +674,12 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 					if tc.ParseArguments(&fetchArgs) == nil && strings.TrimSpace(fetchArgs.URL) != "" {
 						fetchMediaURL = strings.TrimSpace(fetchArgs.URL)
 					}
-					tr, s, part := executeFetchMediaTool(ctx, tc, proxyURL, cfg.FetchMediaDashScopeAPIKey, cfg.FetchMediaDashScopeModel, log)
-					toolResult, step = tr, s
-					if part != nil {
-						fetchedMediaParts = append(fetchedMediaParts, *part)
-					}
 					toolCallContent := "fetch_media"
 					if fetchMediaURL != "" {
 						toolCallContent = "正在查看 " + fetchMediaURL
+					}
+					if log != nil {
+						log.Info("[tool_call] fetch_media tool_id=%s arguments=%s", tc.ID, tc.Arguments)
 					}
 					emitStep(Step{
 						Type:      "tool_call",
@@ -648,6 +689,13 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 						Arguments: tc.Arguments,
 						Timestamp: time.Now(),
 					})
+					tr, s, parts := executeFetchMediaTool(ctx, tc, proxyURL, cfg.FetchMediaDashScopeAPIKey, cfg.FetchMediaDashScopeModel, log)
+					toolResult, step = tr, s
+					for _, p := range parts {
+						if p != nil {
+							fetchedMediaParts = append(fetchedMediaParts, *p)
+						}
+					}
 				} else if tc.Name == "call_agent" {
 					// Agent 调用
 					var args callAgentToolArgs
@@ -660,6 +708,9 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 						} else if targetAgentID != "" {
 							agentName = resolveAgentNameByID(targetAgentID, cfg.CallableAgents)
 						}
+					}
+					if log != nil {
+						log.Info("[tool_call] call_agent agent_id=%s tool_id=%s arguments=%s", targetAgentID, tc.ID, tc.Arguments)
 					}
 					emitStep(Step{
 						Type:      "tool_call",
@@ -688,6 +739,9 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 					if ref.ServerName != "" {
 						displayName = ref.ServerName + "/" + ref.ToolName
 					}
+					if log != nil {
+						log.Info("[tool_call] MCP server_url=%s server_name=%s tool=%s tool_id=%s arguments=%s", ref.ServerURL, ref.ServerName, ref.ToolName, tc.ID, tc.Arguments)
+					}
 					emitStep(Step{
 						Type:        "tool_call",
 						ToolName:    displayName,
@@ -700,8 +754,13 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 					// 带监控的 MCP 工具调用
 					var inputMap map[string]interface{}
 					json.Unmarshal([]byte(tc.Arguments), &inputMap)
+					onArgsResolved := func(resolved map[string]interface{}) {
+						if b, e := json.Marshal(resolved); e == nil {
+							emitStep(Step{Type: "tool_call", ToolName: displayName, MCPServerID: ref.ServerID, ToolID: tc.ID, Arguments: string(b), Timestamp: time.Now()})
+						}
+					}
 					monResult, durationMs := monitorToolCall("mcp", ref.ToolName, ref.ServerURL, "", inputMap, func() (string, error) {
-						r, s := executeMCPTool(ctx, tc, ref, cfg.CallMCPToolFn)
+						r, s := executeMCPTool(ctx, messages, tc, ref, cfg.CallMCPToolFn, onArgsResolved)
 						step = s
 						if s.Type == "tool_error" {
 							return r, fmt.Errorf("%s", s.Error)
@@ -711,7 +770,10 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 					toolResult = monResult
 					step.DurationMs = durationMs
 				} else {
-					// 未知工具
+					// 未知工具（不在 mcpToolMap，可能 LLM 返回的名称与注册名不一致）
+					if log != nil {
+						log.Info("[tool_call] unknown tool=%s (不在 mcpToolMap) tool_id=%s arguments=%s", tc.Name, tc.ID, tc.Arguments)
+					}
 					errMsg := fmt.Sprintf("unsupported tool: %s", tc.Name)
 					emitStep(Step{
 						Type:      "tool_call",
@@ -1196,28 +1258,89 @@ func executeCallAgentTool(ctx context.Context, tc llm.ToolCall, callableAgents [
 	return result, Step{Type: "tool_result", Content: result, AgentID: agentID, ToolName: agentName, Timestamp: time.Now()}
 }
 
-// fetchMediaToolArgs fetch_media 工具参数
+// fetchMediaToolArgs fetch_media 工具参数（支持 url 或 urls，便于一次拉取多个）
 type fetchMediaToolArgs struct {
-	URL string `json:"url"`
+	URL  string   `json:"url"`
+	URLs []string `json:"urls"`
 }
 
-// buildFetchMediaTool 构建 fetch_media 内置工具
+// buildCreatePlanTool 构建 create_plan 内置工具
 func buildCreatePlanTool() llm.Tool {
 	return llm.Tool{
 		Name:        "create_plan",
-		Description: "将复杂任务拆分为多个步骤。调用此工具后，系统将按步骤依次执行，每步完成后你会收到结果并可用于下一步。适用于需要分步完成、且希望用户看到每步进展的任务。",
+		Description: "将复杂任务拆分为多个步骤。调用后系统按步骤依次执行，每步完成后你会收到结果。steps 必须是字符串数组，例如 {\"steps\": [\"步骤1: 查询天气\", \"步骤2: 根据天气推荐穿衣\"]}。仅当任务明确需要分多步且用户希望看到每步进展时调用，且必须作为唯一工具调用。",
 		Parameters: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
 				"steps": map[string]interface{}{
 					"type":        "array",
-					"description": "步骤描述列表，每项为字符串，如 [\"Step1: 查询天气\", \"Step2: 根据天气推荐穿衣\"]",
+					"description": "步骤描述字符串数组，如 [\"步骤1描述\", \"步骤2描述\"]，每项必须为非空字符串",
 					"items":       map[string]string{"type": "string"},
 				},
 			},
 			"required": []string{"steps"},
 		},
 	}
+}
+
+// parseCreatePlanSteps 解析 create_plan 的 steps 参数，支持多种格式容错（部分模型如 Qwen 可能返回非常规格式）
+func parseCreatePlanSteps(tc llm.ToolCall, log logger.Logger) []string {
+	var planArgs struct {
+		Steps []string `json:"steps"`
+	}
+	if err := tc.ParseArguments(&planArgs); err == nil && len(planArgs.Steps) > 0 {
+		valid := make([]string, 0, len(planArgs.Steps))
+		for _, s := range planArgs.Steps {
+			if t := strings.TrimSpace(s); t != "" {
+				valid = append(valid, t)
+			}
+		}
+		if len(valid) > 0 {
+			return valid
+		}
+	}
+	// 容错：尝试从 raw JSON 解析 steps 为字符串（按换行拆）
+	var raw map[string]interface{}
+	if json.Unmarshal([]byte(tc.Arguments), &raw) == nil {
+		if v, ok := raw["steps"]; ok {
+			switch val := v.(type) {
+			case []interface{}:
+				var out []string
+				for _, item := range val {
+					if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+						out = append(out, strings.TrimSpace(s))
+					}
+				}
+				if len(out) > 0 {
+					if log != nil {
+						log.Info("[create_plan] 从 []interface{} 解析 steps 成功 count=%d", len(out))
+					}
+					return out
+				}
+			case string:
+				lines := strings.Split(val, "\n")
+				var collected []string
+				for _, l := range lines {
+					t := strings.TrimSpace(l)
+					t = strings.TrimPrefix(t, "- ")
+					t = strings.TrimPrefix(t, "• ")
+					if t != "" && !strings.HasPrefix(t, "[") && !strings.HasPrefix(t, "{") {
+						collected = append(collected, t)
+					}
+				}
+				if len(collected) > 0 {
+					if log != nil {
+						log.Info("[create_plan] 从 string 按换行解析 steps 成功 count=%d", len(collected))
+					}
+					return collected
+				}
+			}
+		}
+	}
+	if log != nil {
+		log.Warn("[create_plan] 解析 steps 失败 arguments=%q", tc.Arguments)
+	}
+	return nil
 }
 
 // isURLLikelyPrivate 判断 URL 是否可能为内网/私有地址，DashScope 等云端服务无法访问
@@ -1248,71 +1371,132 @@ func isURLLikelyPrivate(rawURL string) bool {
 func buildFetchMediaTool() llm.Tool {
 	return llm.Tool{
 		Name:        "fetch_media",
-		Description: "从 URL 拉取图片或视频内容，供模型进行视觉分析。当用户消息中出现图片/视频链接时，你必须调用此工具获取实际媒体后再回答，不能仅根据 URL 猜测。支持 HTTP/HTTPS 链接。",
+		Description: "从可公网访问的完整 URL 拉取图片或视频，供视觉分析。支持一次传入多个 URL（urls 数组）或单个 URL（url 字段）。仅用于用户消息中明确给出的 URL，禁止编造链接。url/urls 必须以 http:// 或 https:// 开头。",
 		Parameters: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{
 				"url": map[string]interface{}{
 					"type":        "string",
-					"description": "图片或视频的完整 URL（如 https://example.com/image.png）",
+					"description": "单个图片或视频的完整公网 URL",
+				},
+				"urls": map[string]interface{}{
+					"type":        "array",
+					"description": "多个图片/视频的 URL 数组，可一次拉取多张图片或视频",
+					"items":       map[string]string{"type": "string"},
 				},
 			},
-			"required": []string{"url"},
 		},
 	}
 }
 
-// executeFetchMediaTool 执行 fetch_media 工具
-func executeFetchMediaTool(ctx context.Context, tc llm.ToolCall, proxyURL, dashScopeAPIKey, dashScopeModel string, log logger.Logger) (string, Step, *llm.ContentPart) {
+// executeFetchMediaTool 执行 fetch_media 工具（支持 url 或 urls，一次拉取多个），返回所有成功拉取的 parts
+func executeFetchMediaTool(ctx context.Context, tc llm.ToolCall, proxyURL, dashScopeAPIKey, dashScopeModel string, log logger.Logger) (string, Step, []*llm.ContentPart) {
+	parts, result, step := executeFetchMediaToolMulti(ctx, tc, proxyURL, dashScopeAPIKey, dashScopeModel, log)
+	if step.Type == "tool_error" {
+		return result, step, nil
+	}
+	return result, step, parts
+}
+
+// executeFetchMediaToolMulti 内部实现，支持多 URL，返回所有成功拉取的 parts
+func executeFetchMediaToolMulti(ctx context.Context, tc llm.ToolCall, proxyURL, dashScopeAPIKey, dashScopeModel string, log logger.Logger) ([]*llm.ContentPart, string, Step) {
 	var args fetchMediaToolArgs
 	if err := tc.ParseArguments(&args); err != nil {
 		errMsg := "invalid tool arguments: " + err.Error()
-		return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
+		return nil, errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}
 	}
-	urlStr := strings.TrimSpace(args.URL)
+	var urlsToFetch []string
+	if len(args.URLs) > 0 {
+		for _, u := range args.URLs {
+			if t := strings.TrimSpace(u); t != "" {
+				urlsToFetch = append(urlsToFetch, t)
+			}
+		}
+	}
+	if len(urlsToFetch) == 0 && strings.TrimSpace(args.URL) != "" {
+		urlsToFetch = []string{strings.TrimSpace(args.URL)}
+	}
+	if len(urlsToFetch) == 0 {
+		errMsg := "url 或 urls 至少提供一个"
+		return nil, errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}
+	}
 	if log != nil {
-		log.Info("[fetch_media] 拉取 url=%s proxy=%v dashScopeKey=%v model=%s", urlStr, proxyURL != "", dashScopeAPIKey != "", dashScopeModel)
+		log.Info("[fetch_media] 拉取 %d 个 URL proxy=%v dashScopeKey=%v model=%s", len(urlsToFetch), proxyURL != "", dashScopeAPIKey != "", dashScopeModel)
 	}
-	if urlStr == "" {
-		errMsg := "url is empty"
-		return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
+	var parts []*llm.ContentPart
+	var successURLs []string
+	for i, urlStr := range urlsToFetch {
+		if log != nil {
+			log.Info("[fetch_media] 拉取 [%d/%d] url=%s", i+1, len(urlsToFetch), urlStr)
+		}
+		part, _, step := fetchOneMediaURL(ctx, urlStr, tc.ID, proxyURL, dashScopeAPIKey, dashScopeModel, log)
+		if part != nil {
+			parts = append(parts, part)
+			successURLs = append(successURLs, urlStr)
+		}
+		// 单 URL 时失败直接返回；多 URL 时尽量收集成功的
+		if len(urlsToFetch) == 1 && step.Type == "tool_error" {
+			return nil, step.Error, step
+		}
 	}
+	if len(parts) == 0 {
+		errMsg := "所有 URL 均拉取失败"
+		return nil, errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}
+	}
+	resultContent := fmt.Sprintf("已获取 %d 个媒体的内容，请分析。", len(parts))
+	if len(successURLs) == 1 {
+		resultContent = fmt.Sprintf("已获取 %s 的媒体内容，请分析以下内容。", successURLs[0])
+	}
+	step := Step{Type: "tool_result", ToolName: "fetch_media", ToolID: tc.ID, Content: resultContent, Timestamp: time.Now()}
+	return parts, resultContent, step
+}
+
+// fetchOneMediaURL 拉取单个 URL 的媒体，返回 ContentPart 或错误
+func fetchOneMediaURL(ctx context.Context, urlStr, toolID, proxyURL, dashScopeAPIKey, dashScopeModel string, log logger.Logger) (*llm.ContentPart, string, Step) {
 	if !strings.HasPrefix(strings.ToLower(urlStr), "http://") && !strings.HasPrefix(strings.ToLower(urlStr), "https://") {
-		errMsg := "only http/https URLs are allowed"
-		return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
+		errMsg := "url 必须是完整的 http/https 链接（如 https://example.com/image.jpg），不能是文件名、ID 或哈希。当前传入的可能是图片标识符，请使用可公网访问的完整 URL 重试。"
+		return nil, errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: toolID, Error: errMsg, Timestamp: time.Now()}
 	}
 
 	client, err := llm.NewHTTPClient(proxyURL, 30*time.Second)
 	if err != nil {
-		return err.Error(), Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: err.Error(), Timestamp: time.Now()}, nil
+		return nil, err.Error(), Step{Type: "tool_error", ToolName: "fetch_media", ToolID: toolID, Error: err.Error(), Timestamp: time.Now()}
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
 	if err != nil {
-		return err.Error(), Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: err.Error(), Timestamp: time.Now()}, nil
+		return nil, err.Error(), Step{Type: "tool_error", ToolName: "fetch_media", ToolID: toolID, Error: err.Error(), Timestamp: time.Now()}
 	}
 	req.Header.Set("User-Agent", "HY-Hand-Agent/1.0")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return err.Error(), Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: err.Error(), Timestamp: time.Now()}, nil
+		return nil, err.Error(), Step{Type: "tool_error", ToolName: "fetch_media", ToolID: toolID, Error: err.Error(), Timestamp: time.Now()}
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		errMsg := fmt.Sprintf("HTTP %d", resp.StatusCode)
-		return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
+		var errMsg string
+		switch resp.StatusCode {
+		case http.StatusNotFound:
+			errMsg = "URL 返回 404，该链接无效或已失效。请仅使用用户消息中明确提供的、可公网访问的链接，不要根据商品名、描述等编造或猜测图片地址。"
+		case http.StatusForbidden:
+			errMsg = "URL 返回 403，该链接可能需要登录或鉴权。请仅使用用户消息中明确提供的、无需鉴权即可访问的链接。"
+		default:
+			errMsg = fmt.Sprintf("HTTP %d，拉取失败。请确认 URL 有效且可公网访问。", resp.StatusCode)
+		}
+		return nil, errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: toolID, Error: errMsg, Timestamp: time.Now()}
 	}
 
-	// DashScope 限制 data-uri 单条 < 10MB；base64 约膨胀 4/3，故原始限制 ~7MB
-	const maxRawSize = 7 << 20   // 7MB 原始 → base64 约 9.3MB，低于 10MB 上限
-	const maxUploadSize = 100 << 20 // OSS 上传单文件上限约 100MB
-	readLimit := maxRawSize + 1
-	if dashScopeAPIKey != "" {
-		readLimit = maxUploadSize + 1
+	// 有 DashScope API Key 时统一走 OSS 上传（支持至 100MB）；无时用 base64 兜底（≤7MB）
+	const maxUploadSize = 100 << 20 // OSS 单文件上限约 100MB
+	const maxRawSize = 7 << 20     // base64 兜底时原始上限 7MB（编码后约 9.3MB，低于 data-uri 10MB）
+	readLimit := maxUploadSize + 1
+	if dashScopeAPIKey == "" {
+		readLimit = maxRawSize + 1
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(readLimit)))
 	if err != nil {
-		return err.Error(), Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: err.Error(), Timestamp: time.Now()}, nil
+		return nil, err.Error(), Step{Type: "tool_error", ToolName: "fetch_media", ToolID: toolID, Error: err.Error(), Timestamp: time.Now()}
 	}
 	mimeType := resp.Header.Get("Content-Type")
 	if idx := strings.Index(mimeType, ";"); idx > 0 {
@@ -1340,101 +1524,91 @@ func executeFetchMediaTool(ctx context.Context, tc llm.ToolCall, proxyURL, dashS
 	}
 	if !isImage && !isVideo {
 		errMsg := "URL does not point to a supported image or video"
-		return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
+		return nil, errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: toolID, Error: errMsg, Timestamp: time.Now()}
 	}
 	if mimeType == "" {
 		mimeType = "image/png"
 	}
 
-	resultContent := fmt.Sprintf("已获取 %s 的媒体内容，请分析以下内容。", urlStr)
 	step := Step{
 		Type:      "tool_result",
 		ToolName:  "fetch_media",
-		ToolID:    tc.ID,
-		Content:   resultContent,
+		ToolID:    toolID,
+		Content:   fmt.Sprintf("已获取 %s 的媒体内容，请分析以下内容。", urlStr),
 		Timestamp: time.Now(),
 	}
 	var part *llm.ContentPart
 
-	// 大文件（>7MB）：优先上传至 DashScope OSS（与 Dify 一致）；无 APIKey 时退回 URL 直传或报错
-	if len(body) > maxRawSize {
+	// 统一流程：有 DashScope API Key 时全部走 OSS 上传；无时用 base64 兜底（仅 ≤7MB）
+	if dashScopeAPIKey != "" && dashScopeModel != "" {
 		if log != nil {
-			log.Info("[fetch_media] 大文件 bodyBytes=%d dashScopeAPIKey=%v dashScopeModel=%s proxyURL=%v", len(body), dashScopeAPIKey != "", dashScopeModel, proxyURL != "")
+			log.Info("[fetch_media] 使用 OSS 上传 bodyBytes=%d (DashScope Key 已配置)", len(body))
 		}
 		if len(body) > maxUploadSize {
 			errMsg := fmt.Sprintf("media file too large (body=%d bytes, max 100MB for OSS upload)", len(body))
-			return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
-		}
-		if dashScopeAPIKey != "" && dashScopeModel != "" {
-			if log != nil {
-				log.Info("[fetch_media] 尝试 DashScope OSS 上传 body=%d model=%s", len(body), dashScopeModel)
-			}
-			uploadURL, upErr := UploadToDashScopeOSS(ctx, dashScopeAPIKey, dashScopeModel, body, mimeType, log)
-			if upErr != nil {
-				if log != nil {
-					log.Warn("[fetch_media] DashScope OSS 上传失败: %v", upErr)
-				}
-				// OSS 失败时，若原 URL 为内网地址则不可退回 URL 直传（DashScope 无法访问）
-				if isURLLikelyPrivate(urlStr) {
-					errMsg := fmt.Sprintf("DashScope OSS 上传失败: %v。原 URL 为内网地址，DashScope 无法拉取。请确保 DashScope API Key 有效，或使用公网可访问的媒体链接", upErr)
-					return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
-				}
-				// 公网 URL 可尝试直传
-				if log != nil {
-					log.Info("[fetch_media] OSS 失败，改用 URL 直传 url=%s", urlStr)
-				}
-			} else {
-				if log != nil {
-					log.Info("[fetch_media] 已上传 DashScope OSS uploadURL=%s", uploadURL)
-				}
-				if isVideo {
-					part = &llm.ContentPart{Type: "video_url", VideoURL: uploadURL, FPS: 2}
-				} else {
-					part = &llm.ContentPart{Type: "image_url", ImageURL: uploadURL}
-				}
-				return resultContent, step, part
-			}
-		}
-		// 无 API Key 且有代理时：已通过代理拉取到 body，但 body>7MB 无法 base64，必须用 OSS
-		if proxyURL != "" && dashScopeAPIKey == "" {
-			errMsg := fmt.Sprintf("media file too large (body=%d bytes, max 7MB for base64). 请配置 DashScope API Key 以支持大文件上传，或使用公网 URL 直传", len(body))
-			return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
-		}
-		// URL 直传：DashScope 需从该 URL 拉取，内网/私有地址会报 Failed to download multimodal content
-		if isURLLikelyPrivate(urlStr) {
-			errMsg := "媒体 URL 为内网/私有地址，DashScope 无法拉取（会报 Failed to download multimodal content）。请使用公网可访问链接，或配置 DashScope API Key 以通过 OSS 上传（支持最大约 100MB）"
-			return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
+			return nil, errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: toolID, Error: errMsg, Timestamp: time.Now()}
 		}
 		if log != nil {
-			log.Info("[fetch_media] 文件过大 bodyBytes=%d 改用 URL 直传（由 DashScope 拉取，需 URL 公网可访问）", len(body))
+			log.Info("[fetch_media] 上传 DashScope OSS bodyBytes=%d model=%s", len(body), dashScopeModel)
 		}
-		if isVideo {
-			part = &llm.ContentPart{Type: "video_url", VideoURL: urlStr, FPS: 2}
+		uploadURL, upErr := UploadToDashScopeOSS(ctx, dashScopeAPIKey, dashScopeModel, body, mimeType, log)
+		if upErr != nil {
+			if log != nil {
+				log.Warn("[fetch_media] DashScope OSS 上传失败: %v", upErr)
+			}
+			if isURLLikelyPrivate(urlStr) {
+				errMsg := fmt.Sprintf("DashScope OSS 上传失败: %v。原 URL 为内网地址。请确保 DashScope API Key 有效", upErr)
+				return nil, errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: toolID, Error: errMsg, Timestamp: time.Now()}
+			}
+			// 公网 URL 且 OSS 失败：退回 base64（仅小文件）
+			if len(body) <= maxRawSize {
+				if log != nil {
+					log.Info("[fetch_media] OSS 失败，退回 base64 bodyBytes=%d", len(body))
+				}
+			} else {
+				errMsg := fmt.Sprintf("DashScope OSS 上传失败: %v。文件过大无法用 base64 兜底，请检查 API Key", upErr)
+				return nil, errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: toolID, Error: errMsg, Timestamp: time.Now()}
+			}
 		} else {
-			part = &llm.ContentPart{Type: "image_url", ImageURL: urlStr}
+			if log != nil {
+				log.Info("[fetch_media] 已上传 DashScope OSS 成功 (URL len=%d)", len(uploadURL))
+			}
+			if isVideo {
+				part = &llm.ContentPart{Type: "video_url", VideoURL: uploadURL, FPS: 2}
+			} else {
+				part = &llm.ContentPart{Type: "image_url", ImageURL: uploadURL}
+			}
+			return part, "", step
 		}
-		return resultContent, step, part
 	}
 
+	// 无 DashScope API Key：base64 兜底（仅 ≤7MB）
+	if log != nil {
+		log.Info("[fetch_media] 使用 base64 兜底 bodyBytes=%d (未配置 DashScope Key 或 OSS 失败)", len(body))
+	}
+	if len(body) > maxRawSize {
+		errMsg := "请配置 Agent 的 LLM 为 DashScope（Qwen 等）以启用 OSS 上传；或使用 ≤7MB 的媒体文件"
+		return nil, errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: toolID, Error: errMsg, Timestamp: time.Now()}
+	}
 	b64 := base64.StdEncoding.EncodeToString(body)
 	dataURL := fmt.Sprintf("data:%s;base64,%s", mimeType, b64)
 	const maxDataURILen = 10 << 20
 	if len(dataURL) >= maxDataURILen {
-		errMsg := fmt.Sprintf("media base64 后超限 (%d >= %d bytes)，请使用更小的文件", len(dataURL), maxDataURILen)
-		return errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}, nil
+		errMsg := fmt.Sprintf("media base64 后超限 (%d >= %d bytes)，请配置 DashScope 或使用更小文件", len(dataURL), maxDataURILen)
+		return nil, errMsg, Step{Type: "tool_error", ToolName: "fetch_media", ToolID: toolID, Error: errMsg, Timestamp: time.Now()}
 	}
 	if isVideo {
 		part = &llm.ContentPart{Type: "video_url", VideoURL: dataURL, FPS: 2}
 		if log != nil {
-			log.Info("[fetch_media] 视频拉取成功 url=%s mime=%s bodyBytes=%d base64Len=%d fps=2", urlStr, mimeType, len(body), len(b64))
+			log.Info("[fetch_media] 视频 base64 兜底 url=%s bodyBytes=%d fps=2", urlStr, len(body))
 		}
 	} else {
 		part = &llm.ContentPart{Type: "image_url", ImageURL: dataURL}
 		if log != nil {
-			log.Info("[fetch_media] 图片拉取成功 url=%s mime=%s bodyBytes=%d base64Len=%d", urlStr, mimeType, len(body), len(b64))
+			log.Info("[fetch_media] 图片 base64 兜底 url=%s bodyBytes=%d", urlStr, len(body))
 		}
 	}
-	return resultContent, step, part
+	return part, "", step
 }
 
 // runPlanExecute 按 create_plan 拆分的步骤依次执行，每步以（思考 > 工具 > 总结）形式展示，最后合成最终回复
@@ -1466,7 +1640,7 @@ func runPlanExecute(
 	}
 
 	doLLMCall := func(msgs []llm.Message, onFirstToken func(), streamedContent *strings.Builder) (*llm.Response, error) {
-		if streamClient != nil && cfg.OnStep != nil {
+		if streamClient != nil && cfg.OnStep != nil && !cfg.DisableStreaming {
 			return monitorLLMCall(msgs, func() (*llm.Response, error) {
 				return callWithRetry(ctx, log, "ChatWithToolsStream", func() (*llm.Response, error) {
 					firstToken := true
@@ -1484,7 +1658,17 @@ func runPlanExecute(
 							}
 							emitStep(Step{Type: "token", Content: t, Timestamp: time.Now()})
 						},
-						OnThinking: func(t string) { emitStep(Step{Type: "thinking", Content: t, Timestamp: time.Now()}) },
+						OnThinking:    func(t string) { emitStep(Step{Type: "thinking", Content: t, Timestamp: time.Now()}) },
+						OnThinkingDone: func() { emitStep(Step{Type: "thinking_done", Timestamp: time.Now()}) },
+						OnToolCallStart: func(tc llm.ToolCall) {
+							if log != nil {
+								log.Info("[runPlanExecute OnToolCallStart] name=%s tool_id=%s arguments=%s", tc.Name, tc.ID, tc.Arguments)
+							}
+							emitStep(Step{Type: "tool_call", ToolName: tc.Name, ToolID: tc.ID, Arguments: tc.Arguments, Timestamp: time.Now()})
+						},
+						OnToolCallArguments: func(toolID string, arguments string) {
+							emitStep(Step{Type: "tool_call", ToolID: toolID, Arguments: arguments, Timestamp: time.Now()})
+						},
 					})
 					if err != nil {
 						return nil, err
@@ -1520,6 +1704,16 @@ func runPlanExecute(
 	const planMaxToolFailures = 3
 planLoop:
 	for i, stepDesc := range steps {
+		// 推送计划进度，让前端不再长时间显示「create_plan 执行中」
+		emitStep(Step{
+			Type:    "plan_progress",
+			ToolName: "create_plan",
+			ToolID:   createPlanToolID,
+			Content:  fmt.Sprintf("步骤 %d/%d", i+1, len(steps)),
+			Metadata: map[string]interface{}{"step": i + 1, "total": len(steps)},
+			Timestamp: time.Now(),
+		})
+
 		sep := ""
 		if i > 0 {
 			sep = "\n\n"
@@ -1527,9 +1721,9 @@ planLoop:
 		stepHeader := fmt.Sprintf("%s**步骤 %d/%d**\n\n", sep, i+1, len(steps))
 		emitStepHeader := func() { emitStep(Step{Type: "token", Content: stepHeader, Timestamp: time.Now()}) }
 
-		stepPrompt := fmt.Sprintf("请执行步骤 %d/%d: %s", i+1, len(steps), strings.TrimSpace(stepDesc))
+		stepPrompt := fmt.Sprintf("请严格按以下步骤执行（不要偏离或跳过）：\n\n步骤 %d/%d: %s\n\n完成本步后直接给出文字结论，不要再次调用 create_plan。", i+1, len(steps), strings.TrimSpace(stepDesc))
 		if prevResults != "" {
-			stepPrompt += "\n\n之前的步骤结果:\n" + prevResults
+			stepPrompt += "\n\n之前步骤的执行结果（供参考）：\n" + prevResults
 		}
 
 		stepMsgs := make([]llm.Message, 0, len(messages)+4)
@@ -1604,8 +1798,11 @@ planLoop:
 			}
 			stepMsgs = append(stepMsgs, llm.Message{Role: "assistant", Content: resp.Message.Content, ToolCalls: resp.ToolCalls})
 			var fetchedMediaParts []llm.ContentPart
-			for _, tc := range resp.ToolCalls {
+			for ti, tc := range resp.ToolCalls {
 				var toolResult string
+				if log != nil {
+					log.Info("[runPlanExecute tool_call] 开始处理 #%d name=%s tool_id=%s", ti+1, tc.Name, tc.ID)
+				}
 				if tc.Name == "create_plan" {
 					toolResult = "当前处于步骤执行模式，请直接完成本步骤任务"
 				} else if tc.Name == "fetch_media" {
@@ -1622,15 +1819,23 @@ planLoop:
 					if fetchMediaURL != "" {
 						toolCallContent = "正在查看 " + fetchMediaURL
 					}
+					if log != nil {
+						log.Info("[runPlanExecute tool_call] fetch_media tool_id=%s arguments=%s", tc.ID, tc.Arguments)
+					}
 					emitStep(Step{Type: "tool_call", ToolName: "fetch_media", Content: toolCallContent, ToolID: tc.ID, Arguments: tc.Arguments, Timestamp: time.Now()})
-					tr, s, part := executeFetchMediaTool(ctx, tc, proxyURL, cfg.FetchMediaDashScopeAPIKey, cfg.FetchMediaDashScopeModel, log)
+					tr, s, parts := executeFetchMediaTool(ctx, tc, proxyURL, cfg.FetchMediaDashScopeAPIKey, cfg.FetchMediaDashScopeModel, log)
 					toolResult, _ = tr, s
 					emitStep(s)
 					if s.Type == "tool_error" {
 						planToolFailureCount++
+						if log != nil {
+							log.Warn("[runPlanExecute] 工具失败 #%d: %s - %s", planToolFailureCount, tc.Name, s.Error)
+						}
 					}
-					if part != nil {
-						fetchedMediaParts = append(fetchedMediaParts, *part)
+					for _, p := range parts {
+						if p != nil {
+							fetchedMediaParts = append(fetchedMediaParts, *p)
+						}
 					}
 				} else if tc.Name == "call_agent" {
 					var args callAgentToolArgs
@@ -1644,6 +1849,9 @@ planLoop:
 							agentName = resolveAgentNameByID(targetAgentID, cfg.CallableAgents)
 						}
 					}
+					if log != nil {
+						log.Info("[runPlanExecute tool_call] call_agent agent_id=%s tool_id=%s arguments=%s", targetAgentID, tc.ID, tc.Arguments)
+					}
 					emitStep(Step{Type: "tool_call", ToolName: agentName, ToolID: tc.ID, Arguments: tc.Arguments, Timestamp: time.Now()})
 					var inputMap map[string]interface{}
 					json.Unmarshal([]byte(tc.Arguments), &inputMap)
@@ -1652,6 +1860,9 @@ planLoop:
 						emitStep(s)
 						if s.Type == "tool_error" {
 							planToolFailureCount++
+							if log != nil {
+								log.Warn("[runPlanExecute] 工具失败 #%d: %s - %s", planToolFailureCount, agentName, s.Error)
+							}
 							return r, fmt.Errorf("%s", s.Error)
 						}
 						return r, nil
@@ -1661,29 +1872,48 @@ planLoop:
 					if ref.ServerName != "" {
 						displayName = ref.ServerName + "/" + ref.ToolName
 					}
+					if log != nil {
+						log.Info("[runPlanExecute tool_call] MCP server_url=%s server_name=%s tool=%s tool_id=%s arguments=%s", ref.ServerURL, ref.ServerName, ref.ToolName, tc.ID, tc.Arguments)
+					}
 					emitStep(Step{Type: "tool_call", ToolName: displayName, MCPServerID: ref.ServerID, ToolID: tc.ID, Arguments: tc.Arguments, Timestamp: time.Now()})
 					var inputMap map[string]interface{}
 					json.Unmarshal([]byte(tc.Arguments), &inputMap)
+					onArgsResolved := func(resolved map[string]interface{}) {
+						if b, e := json.Marshal(resolved); e == nil {
+							emitStep(Step{Type: "tool_call", ToolName: displayName, MCPServerID: ref.ServerID, ToolID: tc.ID, Arguments: string(b), Timestamp: time.Now()})
+						}
+					}
 					toolResult, _ = monitorToolCall("mcp", ref.ToolName, ref.ServerURL, "", inputMap, func() (string, error) {
-						r, s := executeMCPTool(ctx, tc, ref, cfg.CallMCPToolFn)
+						r, s := executeMCPTool(ctx, stepMsgs, tc, ref, cfg.CallMCPToolFn, onArgsResolved)
 						emitStep(s)
 						if s.Type == "tool_error" {
 							planToolFailureCount++
+							if log != nil {
+								log.Warn("[runPlanExecute] 工具失败 #%d: %s - %s", planToolFailureCount, displayName, s.Error)
+							}
 							return r, fmt.Errorf("%s", s.Error)
 						}
 						return r, nil
 					})
 				} else {
+					if log != nil {
+						log.Info("[runPlanExecute tool_call] unknown tool=%s (不在 mcpToolMap) tool_id=%s arguments=%s", tc.Name, tc.ID, tc.Arguments)
+					}
 					toolResult = fmt.Sprintf("unsupported tool: %s", tc.Name)
+					// 仍先 emit tool_call 以便前端显示参数
+					emitStep(Step{Type: "tool_call", ToolName: tc.Name, ToolID: tc.ID, Arguments: tc.Arguments, Timestamp: time.Now()})
 					s := Step{Type: "tool_error", ToolName: tc.Name, ToolID: tc.ID, Error: toolResult, Timestamp: time.Now()}
 					emitStep(s)
 					planToolFailureCount++
+					if log != nil {
+						log.Warn("[runPlanExecute] 工具失败 #%d: %s - %s", planToolFailureCount, tc.Name, s.Error)
+					}
 				}
 				stepMsgs = append(stepMsgs, llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Name, Content: toolResult})
 				if planToolFailureCount >= planMaxToolFailures {
 					stepConclusion = "工具调用已连续失败 3 次，计划执行中止。"
 					if log != nil {
-						log.Warn("[runPlanExecute] 工具失败累计 %d 次，中止计划", planToolFailureCount)
+						log.Warn("[runPlanExecute] 工具失败累计 %d 次，中止计划（详见上方各次失败日志）", planToolFailureCount)
 					}
 					break
 				}
@@ -1873,6 +2103,35 @@ func trySummarizeContext(ctx context.Context, cfg *ChatConfig, messages *[]llm.M
 	return nil
 }
 
+// sanitizeToolNameForLLM 将工具名规范为 Gemini 等 API 可接受的格式：以字母或下划线开头，
+// 仅含 a-z A-Z 0-9 _ . : -，最长 64 字符。MCP 工具名可能含 /、空格等非法字符，需在传给 LLM 前处理。
+func sanitizeToolNameForLLM(name string) string {
+	const maxLen = 64
+	valid := func(r rune) bool {
+		return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == ':' || r == '-'
+	}
+	sb := strings.Builder{}
+	for _, r := range name {
+		if valid(r) {
+			sb.WriteRune(r)
+		} else {
+			sb.WriteRune('_')
+		}
+	}
+	s := strings.Trim(sb.String(), "_")
+	if s == "" {
+		s = "tool"
+	}
+	r0, _ := utf8.DecodeRuneInString(s)
+	if (r0 < 'a' || r0 > 'z') && (r0 < 'A' || r0 > 'Z') && r0 != '_' {
+		s = "t_" + s
+	}
+	if len(s) > maxLen {
+		s = s[:maxLen]
+	}
+	return s
+}
+
 // buildAllTools 构建完整的 LLM 工具列表（call_agent + fetch_media + MCP 工具）
 // 返回工具列表和 MCP 工具名 → MCPToolRef 的映射
 func buildAllTools(callableAgents []CallableAgent, mcpTools []MCPToolRef, visionSupported bool) ([]llm.Tool, map[string]*MCPToolRef) {
@@ -1896,17 +2155,16 @@ func buildAllTools(callableAgents []CallableAgent, mcpTools []MCPToolRef, vision
 		usedNames["fetch_media"] = true
 	}
 
-	// 4. 添加 MCP 工具
+	// 4. 添加 MCP 工具（名称需符合 Gemini 等 API 规范：字母/下划线开头，仅 a-zA-Z0-9_.:-，最长 64）
 	for i := range mcpTools {
 		ref := &mcpTools[i]
-		name := ref.LLMToolName
-		if name == "" {
-			name = ref.ToolName
+		raw := ref.LLMToolName
+		if raw == "" {
+			raw = ref.ToolName
 		}
-
-		// 处理名称冲突：用 ServerName 前缀消歧
+		name := sanitizeToolNameForLLM(raw)
 		if usedNames[name] {
-			name = ref.ServerName + "_" + ref.ToolName
+			name = sanitizeToolNameForLLM(ref.ServerName + "_" + ref.ToolName)
 		}
 		if usedNames[name] {
 			// 仍然冲突，跳过并记录
@@ -1926,8 +2184,94 @@ func buildAllTools(callableAgents []CallableAgent, mcpTools []MCPToolRef, vision
 	return tools, mcpToolMap
 }
 
-// executeMCPTool 执行 MCP 工具调用
-func executeMCPTool(ctx context.Context, tc llm.ToolCall, ref *MCPToolRef, callFn CallMCPToolFunc) (string, Step) {
+// resolveRef 从 messages 中解析 $ref，格式：{"$ref":{"msg_index":3}} 或 {"$ref":{"msg_index":3,"path":"tool_calls.0.arguments"}}
+func resolveRef(messages []llm.Message, refMap map[string]interface{}) (string, error) {
+	idx, ok := refMap["msg_index"]
+	if !ok {
+		return "", fmt.Errorf("$ref missing msg_index")
+	}
+	var msgIndex int
+	switch v := idx.(type) {
+	case float64:
+		msgIndex = int(v)
+	case int:
+		msgIndex = v
+	default:
+		return "", fmt.Errorf("$ref msg_index must be number")
+	}
+	if msgIndex < 0 || msgIndex >= len(messages) {
+		return "", fmt.Errorf("$ref msg_index %d out of range (messages len=%d)", msgIndex, len(messages))
+	}
+	msg := &messages[msgIndex]
+	path, _ := refMap["path"].(string)
+	if path == "" {
+		path = "content"
+	}
+	if path == "content" {
+		return msg.Content, nil
+	}
+	if strings.HasPrefix(path, "tool_calls.") {
+		parts := strings.Split(path, ".")
+		if len(parts) >= 3 && parts[1] != "" {
+			var toolIdx int
+			if _, err := fmt.Sscanf(parts[1], "%d", &toolIdx); err == nil && msg.Role == "assistant" && toolIdx < len(msg.ToolCalls) {
+				return msg.ToolCalls[toolIdx].Arguments, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("$ref path %q not supported", path)
+}
+
+// resolveMCPArgsWithRender 递归解析 args 中的 $ref，用 messages 中的内容替换
+func resolveMCPArgsWithRender(messages []llm.Message, args map[string]interface{}) (map[string]interface{}, error) {
+	out := make(map[string]interface{})
+	for k, v := range args {
+		resolved, err := resolveValueRefs(messages, v)
+		if err != nil {
+			return nil, err
+		}
+		out[k] = resolved
+	}
+	return out, nil
+}
+
+func resolveValueRefs(messages []llm.Message, v interface{}) (interface{}, error) {
+	switch val := v.(type) {
+	case map[string]interface{}:
+		if ref, ok := val["$ref"]; ok && len(val) == 1 {
+			refMap, ok := ref.(map[string]interface{})
+			if !ok {
+				return nil, fmt.Errorf("$ref value must be object")
+			}
+			return resolveRef(messages, refMap)
+		}
+		out := make(map[string]interface{})
+		for k, sub := range val {
+			res, err := resolveValueRefs(messages, sub)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = res
+		}
+		return out, nil
+	case []interface{}:
+		out := make([]interface{}, len(val))
+		for i, sub := range val {
+			res, err := resolveValueRefs(messages, sub)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = res
+		}
+		return out, nil
+	default:
+		return v, nil
+	}
+}
+
+// executeMCPTool 执行 MCP 工具调用，支持 arguments 中的 $ref 引用历史消息内容
+// onArgsResolved 在 $ref 解析成功后调用，用于向前端推送渲染后的参数（便于用户查看实际传参）
+func executeMCPTool(ctx context.Context, messages []llm.Message, tc llm.ToolCall, ref *MCPToolRef, callFn CallMCPToolFunc, onArgsResolved func(resolvedArgs map[string]interface{})) (string, Step) {
 	displayName := ref.ToolName
 	if ref.ServerName != "" {
 		displayName = ref.ServerName + "/" + ref.ToolName
@@ -1943,6 +2287,18 @@ func executeMCPTool(ctx context.Context, tc llm.ToolCall, ref *MCPToolRef, callF
 	if err := tc.ParseArguments(&args); err != nil {
 		errMsg := "invalid tool arguments: " + err.Error()
 		return errMsg, Step{Type: "tool_error", ToolName: displayName, ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}
+	}
+
+	// 解析 $ref 引用并替换
+	args, err := resolveMCPArgsWithRender(messages, args)
+	if err != nil {
+		errMsg := "resolve $ref failed: " + err.Error()
+		return errMsg, Step{Type: "tool_error", ToolName: displayName, ToolID: tc.ID, Error: errMsg, Timestamp: time.Now()}
+	}
+
+	// 向前端推送渲染后的参数，便于动态展示
+	if onArgsResolved != nil {
+		onArgsResolved(args)
 	}
 
 	result, err := callFn(ctx, ref.ServerURL, ref.ToolName, args)
@@ -2006,13 +2362,26 @@ func BuildEnhancedSystemPrompt(basePrompt string, callableAgents []CallableAgent
 		// 模型支持 function calling，提供可调用资源列表
 		fetchMediaBlock := ""
 		fetchMediaLine := ""
+		mcpRefBlock := ""
+		if len(mcpTools) > 0 {
+			mcpRefBlock = `
+### MCP 工具参数引用（$ref）
+
+当某个 MCP 工具参数需要填入**对话历史中已有的内容**（如上一轮工具调用的结果、assistant 的文本、或某次工具调用的参数）时，可使用 $ref 引用，由系统自动替换，避免重复生成大段内容：
+
+在参数值处填写 {"$ref": {"msg_index": N}} 表示使用 messages 中第 N 条消息的 content。
+或 {"$ref": {"msg_index": N, "path": "tool_calls.0.arguments"}} 表示使用第 N 条 assistant 消息中第 0 个 tool_call 的 arguments。
+
+msg_index 为 messages 数组下标（从 0 开始）。path 默认为 "content"；引用工具调用的参数时用 "tool_calls.序号.arguments"。
+`
+		}
 		if visionSupported {
 			fetchMediaBlock = `
 ### 图片/视频分析（fetch_media 工具）
 
-要真实「看到」并分析图片或视频的像素内容（如文字、纹理、画面细节），必须先调用 fetch_media 拉取媒体，否则无法进行视觉分析。当用户消息中出现图片/视频 URL 且需要分析其内容时，必须调用 fetch_media 获取后再回答，不能仅根据 URL 猜测或凭经验推演。
+要真实「看到」并分析图片或视频的像素内容，必须先调用 fetch_media 拉取媒体。**仅拉取用户消息中明确给出的、完整的图片/视频 URL**。禁止根据商品名、描述、网页内容等编造或猜测链接（如 Amazon、淘宝等电商图片链接往往需鉴权或已失效，会导致 404）。若用户未提供可访问的媒体链接，应直接说明无法获取，而非虚构 URL。
 `
-			fetchMediaLine = "用户分享图片/视频链接且需分析其内容时，必须先调用 fetch_media 拉取后再回答。\n"
+			fetchMediaLine = "用户分享图片/视频链接时，用 fetch_media 拉取后分析；仅使用用户明确提供的 URL，禁止编造链接。\n"
 		}
 		return fmt.Sprintf(`%s
 
@@ -2023,14 +2392,14 @@ func BuildEnhancedSystemPrompt(basePrompt string, callableAgents []CallableAgent
 %s
 %s
 %s
-当你需要某个 Agent 协助时，请使用 call_agent 工具，传入对应的 agent_id 和消息。
+%s当你需要某个 Agent 协助时，请使用 call_agent 工具，传入对应的 agent_id 和消息。
 当你需要生成文件或执行外部能力时，请优先使用已提供的 MCP 工具。
 %s当用户询问你能调用哪些 Agent 时，请直接列出上面的 Agent 信息。
 当用户询问你能调用哪些 MCP 工具时，请直接列出上面的 MCP 工具信息。
 不要自己编造 JSON 格式来调用 Agent，必须使用 call_agent 工具。
 不要声称“无法调用工具”或“没有 MCP”，如果上面存在可调用工具，请按列表如实回答。
 若用户给出多步骤任务且希望看到每步进展，可调用 create_plan 工具拆分步骤，系统将按步骤依次执行并反馈每步结果。
-`, basePrompt, sectionOrFallback("## 可调用的 Agent", agentListStr, "（无）"), sectionOrFallback("## 可调用的 MCP 工具", toolListStr, "（无）"), fetchMediaBlock, fetchMediaLine)
+`, basePrompt, sectionOrFallback("## 可调用的 Agent", agentListStr, "（无）"), sectionOrFallback("## 可调用的 MCP 工具", toolListStr, "（无）"), fetchMediaBlock, mcpRefBlock, fetchMediaLine)
 	}
 
 	// 模型不支持 function calling，用 JSON 文本格式引导
@@ -2238,6 +2607,7 @@ func (fw *FlusherWriter) Flush()                      { fw.FlushFn() }
 
 // ExecuteChatSSE 以 SSE 流式方式执行对话
 // 自动设置 OnStep 回调，实时推送 steps，最后推送 final + done
+// 使用 channel 解耦：step 写入异步进行，避免慢客户端阻塞 LLM 流读取
 func ExecuteChatSSE(ctx context.Context, cfg *ChatConfig, userMessage string, w SSEWriter) {
 	writeEvent := func(event string, data interface{}) {
 		payload, _ := json.Marshal(data)
@@ -2246,11 +2616,24 @@ func ExecuteChatSSE(ctx context.Context, cfg *ChatConfig, userMessage string, w 
 		w.Flush()
 	}
 
+	stepCh := make(chan Step, 64)
+	done := make(chan struct{})
+
+	go func() {
+		for step := range stepCh {
+			writeEvent(step.Type, step)
+		}
+		close(done)
+	}()
+
 	cfg.OnStep = func(step Step) {
-		writeEvent(step.Type, step)
+		stepCh <- step
 	}
 
 	result, err := ExecuteChat(ctx, cfg, userMessage)
+	close(stepCh)
+	<-done
+
 	if err != nil {
 		writeEvent("error", map[string]string{"error": err.Error()})
 		return
@@ -2280,6 +2663,8 @@ func ParseCallableAgentsFromConfig(config map[string]interface{}) []CallableAgen
 				ID:          getStringFromMap(agentMap, "id"),
 				Name:        getStringFromMap(agentMap, "name"),
 				Description: getStringFromMap(agentMap, "description"),
+				Block:       getBoolPtrFromMap(agentMap, "block"),
+				Poll:        getBoolPtrFromMap(agentMap, "poll"),
 			})
 		}
 	}
@@ -2294,9 +2679,30 @@ func CallableAgentsFromMaps(maps []map[string]interface{}) []CallableAgent {
 			ID:          getStringFromMap(m, "id"),
 			Name:        getStringFromMap(m, "name"),
 			Description: getStringFromMap(m, "description"),
+			Block:       getBoolPtrFromMap(m, "block"),
+			Poll:        getBoolPtrFromMap(m, "poll"),
 		})
 	}
 	return agents
+}
+
+// IsCallableAgentBlocking 判断该可调用 Agent 是否使用同步阻塞模式（nil/true 为阻塞，false 为非阻塞）
+func IsCallableAgentBlocking(agent CallableAgent) bool {
+	if agent.Block == nil {
+		return true
+	}
+	return *agent.Block
+}
+
+// IsCallableAgentPoll 判断 block=false 时是否轮询直到完成（nil/true 为轮询，false 为仅发起不轮询）
+func IsCallableAgentPoll(agent CallableAgent) bool {
+	if agent.Block != nil && *agent.Block {
+		return true
+	}
+	if agent.Poll == nil {
+		return true
+	}
+	return *agent.Poll
 }
 
 // ParsePromptParamsFromConfig 从 config map 解析 prompt_params
@@ -2362,6 +2768,16 @@ func getBoolFromMap(m map[string]interface{}, key string) bool {
 	return false
 }
 
+func getBoolPtrFromMap(m map[string]interface{}, key string) *bool {
+	if _, ok := m[key]; !ok {
+		return nil
+	}
+	if v, ok := m[key].(bool); ok {
+		return &v
+	}
+	return nil
+}
+
 func getMapFromMap(m map[string]interface{}, key string) map[string]interface{} {
 	if v, ok := m[key].(map[string]interface{}); ok && v != nil {
 		return v
@@ -2370,6 +2786,25 @@ func getMapFromMap(m map[string]interface{}, key string) map[string]interface{} 
 }
 
 // ========== LLM 调用重试和日志 ==========
+
+// isNonRetryableError 判断错误是否为不可重试（重试无意义的客户端错误）
+// [关键逻辑] 400 请求错误、媒体下载失败、参数错误等，重试不会改变结果
+func isNonRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	// DashScope/OpenAI 媒体下载失败
+	if strings.Contains(s, "failed to download multimodal content") {
+		return true
+	}
+	// 通用 400 客户端错误（参数错误、格式错误等）
+	// invalid_request_error=type, invalid_parameter_error=code
+	if strings.Contains(s, "status=400") || strings.Contains(s, "invalid_request_error") || strings.Contains(s, "invalid_parameter_error") {
+		return true
+	}
+	return false
+}
 
 // callWithRetry 带重试的 LLM 调用
 func callWithRetry(ctx context.Context, log logger.Logger, callType string, fn func() (*llm.Response, error)) (*llm.Response, error) {
@@ -2384,6 +2819,14 @@ func callWithRetry(ctx context.Context, log logger.Logger, callType string, fn f
 		resp, err := fn()
 		if err == nil {
 			return resp, nil
+		}
+
+		// 不可重试错误：直接返回，避免无效重试（如 Failed to download multimodal content）
+		if isNonRetryableError(err) {
+			if log != nil {
+				log.Warn("%s 遇到不可重试错误，跳过重试: %v", callType, err)
+			}
+			return nil, err
 		}
 
 		// 最后一次尝试失败

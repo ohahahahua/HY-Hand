@@ -8,12 +8,22 @@ export interface TaskListResponse {
   offset: number
 }
 
+// Token 用量统计（用于监控是否接近/超出 max_context_tokens 触发总结）
+export interface TokenStats {
+  used_tokens: number
+  max_context_tokens: number
+  percent: number
+  estimated?: boolean // true 时 used 来自 messages 估算（llm_calls 无记录）
+}
+
 // Session 会话实体（后端创建和管理）
 export interface Session {
   id: string
   agent_id: string
   status: 'active' | 'closed'
   metadata: Record<string, any> | null
+  messages?: any[]
+  token_stats?: TokenStats
   created_at: string
   updated_at: string
   closed_at: string | null
@@ -25,6 +35,10 @@ export interface SessionSummary {
   start_time: string
   last_time: string
   last_status: string
+  used_tokens?: number
+  max_context_tokens?: number
+  token_percent?: number
+  token_estimated?: boolean
 }
 
 export interface SessionListResponse {

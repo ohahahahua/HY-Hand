@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -238,10 +239,15 @@ type AgentBootstrapResponse struct {
 
 // MCPServerBootstrapInfo Agent 启动时下发的 MCP Server 信息
 type MCPServerBootstrapInfo struct {
-	ID    string                 `json:"id"`
-	Name  string                 `json:"name"`
-	URL   string                 `json:"url"`
-	Tools []MCPToolBootstrapInfo `json:"tools"`
+	ID           string                 `json:"id"`
+	Name         string                 `json:"name"`
+	URL          string                 `json:"url"`
+	Tools        []MCPToolBootstrapInfo `json:"tools"`
+	ToolPolicies *struct {               // 工具策略（llm_tools 白名单），供容器在 ListTools 发现时过滤
+		LLMTools    []string `json:"llm_tools,omitempty"`
+		RenderTools []string `json:"render_tools,omitempty"`
+	} `json:"tool_policies,omitempty"`
+	UseRenderTools bool `json:"use_render_tools,omitempty"` // 是否为 PromptRenderer 类型
 }
 
 type mcpBindingToolPolicies struct {
@@ -325,17 +331,28 @@ func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
 					continue
 				}
 				info := MCPServerBootstrapInfo{
-					ID:   srv.ID,
-					Name: srv.Name,
-					URL:  srv.URL,
+					ID:              srv.ID,
+					Name:            srv.Name,
+					URL:             srv.URL,
+					UseRenderTools:  useRenderTools,
 				}
-				// 从 config.tools 提取工具列表
+				policies := policyMap[srv.ID]
+				// 下发工具策略，供容器在 bootstrap 工具为空、走 ListTools 发现时按配置过滤
+				if len(policies.LLMTools) > 0 || len(policies.RenderTools) > 0 {
+					info.ToolPolicies = &struct {
+						LLMTools    []string `json:"llm_tools,omitempty"`
+						RenderTools []string `json:"render_tools,omitempty"`
+					}{
+						LLMTools:    mapKeys(policies.LLMTools),
+						RenderTools: mapKeys(policies.RenderTools),
+					}
+				}
+				// 从 config.tools 提取工具列表（已按策略过滤）
 				if srv.Config != nil {
 					if toolsRaw, ok := srv.Config["tools"]; ok {
 						toolsJSON, _ := json.Marshal(toolsRaw)
 						var tools []MCPToolBootstrapInfo
 						if json.Unmarshal(toolsJSON, &tools) == nil {
-							policies := policyMap[srv.ID]
 							info.Tools = filterBootstrapToolsByPolicies(tools, policies, useRenderTools)
 						}
 					}
@@ -359,10 +376,10 @@ type HistoryMessage struct {
 	Name        string           `json:"name,omitempty"`         // tool 消息的工具名
 }
 
-// ChatAttachment 聊天附件（图片，用于 vision）
+// ChatAttachment 聊天附件（图片/视频，用于 vision）
 type ChatAttachment struct {
 	Data     string `json:"data"`      // base64 编码
-	MimeType string `json:"mime_type"` // image/png, image/jpeg
+	MimeType string `json:"mime_type"` // image/png, image/jpeg, video/mp4 等
 }
 
 // TestChatRequest 测试对话请求
@@ -375,10 +392,11 @@ type TestChatRequest struct {
 	CallableAgents []map[string]interface{} `json:"callable_agents"` // 可调用的 Agent 列表
 	PromptParams   []map[string]interface{} `json:"prompt_params"`   // 提示词参数配置（可选）
 	Stream         *bool                    `json:"stream"`          // 是否使用 SSE 流式输出，默认 true
+	StreamLLM      *bool                    `json:"stream_llm"`      // 是否流式调用 LLM，默认 true；false 时一次性返回，可避免 tool_call arguments 流式传输过慢
 	MaxIterations  int                      `json:"max_iterations"`   // 最大迭代次数，0 使用默认值
 	EnableThinking *bool                    `json:"enable_thinking"` // 是否开启深度思考（nil=模型默认, true=开启, false=关闭）
 	UseVision      bool                     `json:"use_vision"`       // 是否使用视觉能力（需模型支持）
-	Attachments    []ChatAttachment          `json:"attachments"`      // 图片附件（base64），use_vision 时生效
+	Attachments    []ChatAttachment          `json:"attachments"`      // 图片/视频附件（base64），use_vision 时生效
 }
 
 // TestChat 测试对话（不需要启动 Agent）
@@ -438,8 +456,9 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 		history = append(history, m)
 	}
 
-	// 构建 CallAgentFn 闭包：捕获 SessionID，从 session metadata 获取回调 URL 注入 PushConfig
-	callAgentFn := h.buildCallAgentFn(req.SessionID)
+	// 构建 CallAgentFn 闭包：捕获 SessionID、callableAgents，从 session metadata 获取回调 URL 注入 PushConfig
+	callableAgents := chat.CallableAgentsFromMaps(req.CallableAgents)
+	callAgentFn := h.buildCallAgentFn(req.SessionID, callableAgents)
 
 	// 构建统一配置
 	promptParams := chat.PromptParamsFromMaps(req.PromptParams)
@@ -453,7 +472,7 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 		LLMConfigInfo:       llmConfigInfo,
 		SystemPrompt:        req.SystemPrompt,
 		History:             history,
-		CallableAgents:      chat.CallableAgentsFromMaps(req.CallableAgents),
+		CallableAgents:      callableAgents,
 		PromptParams:        promptParams,
 		CallAgentFn:         callAgentFn,
 		Logger:              h.logger,
@@ -464,16 +483,17 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 		EnableThinking:      req.EnableThinking,
 		VisionSupported:     visionSupported && req.UseVision, // use_vision=false 时按「仅文本」：不加 fetch_media、不注入 vision 提示词
 		FetchMediaProxyURL:  fetchMediaProxyURL,
+		DisableStreaming:    req.StreamLLM != nil && !*req.StreamLLM, // 仅 stream_llm=false 时禁用 LLM 流式
 	}
-	// DashScope 大文件上传：qwen/custom(dashscope) 时传入 APIKey+Model，用于 >7MB 文件上传 OSS
+	// DashScope 大文件上传：qwen 或 BaseURL 含 dashscope 时传入 APIKey+Model，统一走 OSS 上传
 	if llmCfg, cfgErr := h.llmService.GetConfig(req.LLMConfigID); cfgErr == nil && llmCfg != nil && visionSupported &&
-		(llmCfg.Provider == "qwen" || (llmCfg.Provider == "custom" && strings.Contains(strings.ToLower(llmCfg.BaseURL), "dashscope"))) {
+		(llmCfg.Provider == "qwen" || strings.Contains(strings.ToLower(llmCfg.BaseURL), "dashscope")) {
 		cfg.FetchMediaDashScopeAPIKey = llmCfg.APIKey
 		cfg.FetchMediaDashScopeModel = llmCfg.Model
 		log.Printf("[agent_handler] fetch_media DashScope 已注入 apiKey=%v model=%s", llmCfg.APIKey != "", llmCfg.Model)
 	}
 
-	// 视觉附件：use_vision 且有 attachments 时注入
+	// 视觉附件：use_vision 且有 attachments 时注入（支持图片与视频）
 	if req.UseVision && len(req.Attachments) > 0 {
 		cfg.UserAttachments = make([]llm.ContentPart, 0, len(req.Attachments))
 		for _, a := range req.Attachments {
@@ -484,10 +504,34 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 			if mime == "" {
 				mime = "image/png"
 			}
-			cfg.UserAttachments = append(cfg.UserAttachments, llm.ContentPart{
-				Type:     "image_url",
-				ImageURL: fmt.Sprintf("data:%s;base64,%s", mime, a.Data),
-			})
+			isVideo := strings.HasPrefix(mime, "video/")
+			if isVideo && cfg.FetchMediaDashScopeAPIKey != "" && cfg.FetchMediaDashScopeModel != "" {
+				// 视频优先走 OSS 上传，避免 base64 请求体过大
+				body, err := base64.StdEncoding.DecodeString(a.Data)
+				if err == nil {
+					uploadURL, upErr := chat.UploadToDashScopeOSS(c.Request.Context(), cfg.FetchMediaDashScopeAPIKey, cfg.FetchMediaDashScopeModel, body, mime, h.logger)
+					if upErr == nil {
+						cfg.UserAttachments = append(cfg.UserAttachments, llm.ContentPart{
+							Type:     "video_url",
+							VideoURL: uploadURL,
+							FPS:      2,
+						})
+						continue
+					}
+				}
+			}
+			if isVideo {
+				cfg.UserAttachments = append(cfg.UserAttachments, llm.ContentPart{
+					Type:     "video_url",
+					VideoURL: fmt.Sprintf("data:%s;base64,%s", mime, a.Data),
+					FPS:      2,
+				})
+			} else {
+				cfg.UserAttachments = append(cfg.UserAttachments, llm.ContentPart{
+					Type:     "image_url",
+					ImageURL: fmt.Sprintf("data:%s;base64,%s", mime, a.Data),
+				})
+			}
 		}
 	}
 
@@ -727,6 +771,17 @@ func (h *AgentHandler) loadMCPToolsForAgent(agentID string) ([]chat.MCPToolRef, 
 	return mcpTools, mcpClients
 }
 
+func mapKeys(m map[string]bool) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
 func buildBindingPolicyMap(bindings []models.AgentMCPServerBinding) map[string]mcpBindingToolPolicies {
 	result := make(map[string]mcpBindingToolPolicies, len(bindings))
 	for _, b := range bindings {
@@ -818,10 +873,10 @@ func (h *AgentHandler) extractToolsFromConfig(config models.JSONB) []mcp.ToolInf
 }
 
 // buildCallAgentFn 构建 A2A 调用闭包
-// [做什么] 根据 SessionID 生成 CallAgentFunc：如果 session metadata 中有回调 URL，自动注入 PushConfig
-// [关键逻辑] 闭包捕获 sessionID，每次调用时查询 session metadata 获取 callback_url
-// [陷阱提示] session 不存在或没有 callback_url 时降级为普通 A2A 调用，不会报错
-func (h *AgentHandler) buildCallAgentFn(sessionID string) chat.CallAgentFunc {
+// [做什么] 根据 SessionID、callableAgents 生成 CallAgentFunc：若 session metadata 有 callback_url 且被调 Agent 支持 Push 则注入 PushConfig；若 callableAgents 中该 Agent 的 block=false 则使用非阻塞+轮询
+// [关键逻辑] 闭包捕获 sessionID、callableAgents，每次调用时按 agentID 查找 block 配置；block=false 时传 Blocking 给 A2A
+// [陷阱提示] session 无 callback_url 或被调 Agent 未启用 push_notifications 时降级为普通 A2A 调用，不会报错
+func (h *AgentHandler) buildCallAgentFn(sessionID string, callableAgents []chat.CallableAgent) chat.CallAgentFunc {
 	return func(ctx context.Context, agentID, message string) (string, error) {
 		if agentID == "" {
 			return "", fmt.Errorf("agent_id is empty")
@@ -835,40 +890,84 @@ func (h *AgentHandler) buildCallAgentFn(sessionID string) chat.CallAgentFunc {
 
 		a2aURL := strings.TrimRight(agentCard.Endpoint, "/") + "/a2a"
 
-		// 尝试从 session metadata 获取回调 URL
+		// 尝试从 session metadata 获取回调 URL（调用方 callback_url 决策）
 		var pushConfig *sdka2a.PushConfig
-		if sessionID != "" && h.monitoringService != nil {
+		var noCallbackReason string // 便于排查：为何未使用 callback_url
+		if sessionID == "" {
+			noCallbackReason = "session_id 为空"
+		} else if h.monitoringService == nil {
+			noCallbackReason = "monitoringService 未配置"
+		} else {
 			session, err := h.monitoringService.GetSession(sessionID)
-			if err == nil && session != nil && session.Metadata != nil {
-				if callbackURL, ok := session.Metadata["callback_url"].(string); ok && callbackURL != "" {
-					pushConfig = &sdka2a.PushConfig{
-						URL: callbackURL,
-					}
-					// 可选：从 metadata 中读取认证信息
-					if token, ok := session.Metadata["callback_token"].(string); ok && token != "" {
-						pushConfig.Token = token
-					}
-					if authScheme, ok := session.Metadata["callback_auth_scheme"].(string); ok && authScheme != "" {
-						if authCredentials, ok := session.Metadata["callback_auth_credentials"].(string); ok && authCredentials != "" {
-							pushConfig.Auth = &sdka2a.PushAuthInfo{
-								Schemes:     []string{authScheme},
-								Credentials: authCredentials,
-							}
+			if err != nil {
+				noCallbackReason = "session 查询失败: " + err.Error()
+			} else if session == nil || session.Metadata == nil {
+				noCallbackReason = "session 不存在或 metadata 为空"
+			} else if callbackURL, ok := session.Metadata["callback_url"].(string); !ok || callbackURL == "" {
+				noCallbackReason = "session metadata 中无 callback_url"
+			} else {
+				pushConfig = &sdka2a.PushConfig{URL: callbackURL}
+				if token, ok := session.Metadata["callback_token"].(string); ok && token != "" {
+					pushConfig.Token = token
+				}
+				if authScheme, ok := session.Metadata["callback_auth_scheme"].(string); ok && authScheme != "" {
+					if authCredentials, ok := session.Metadata["callback_auth_credentials"].(string); ok && authCredentials != "" {
+						pushConfig.Auth = &sdka2a.PushAuthInfo{
+							Schemes:     []string{authScheme},
+							Credentials: authCredentials,
 						}
 					}
-					log.Printf("[CallAgent] Push notification enabled for session %s -> %s", sessionID, callbackURL)
 				}
+				log.Printf("[CallAgent] 调用方使用 callback_url: session=%s url=%s", sessionID, callbackURL)
 			}
 		}
 
-		// 有 PushConfig 则使用 push 模式，否则普通调用
+		// 校验被调 Agent 是否支持 Push Notification（被调方能力校验）
 		if pushConfig != nil {
-			log.Printf("[CallAgent] Agent %s via A2A with push: %s", agentID, a2aURL)
-			return a2a.CallAgentWithPush(ctx, a2aURL, message, pushConfig, h.logger)
+			pushSupported := false
+			if agentCard.Metadata != nil {
+				if v, ok := agentCard.Metadata["push_notifications"].(bool); ok {
+					pushSupported = v
+				}
+			}
+			if !pushSupported {
+				noCallbackReason = "被调 Agent " + agentID + " 未启用 push_notifications"
+				log.Printf("[CallAgent] 被调方不支持 Push: agent=%s (config.push_notifications=false)，降级为同步调用", agentID)
+				pushConfig = nil
+			}
 		}
 
-		log.Printf("[CallAgent] Agent %s via A2A: %s", agentID, a2aURL)
-		return a2a.CallAgent(ctx, a2aURL, message, h.logger)
+		// 按 agentID 查找 block/poll 配置
+		useBlocking := true
+		usePoll := true
+		for _, ca := range callableAgents {
+			if ca.ID == agentID {
+				useBlocking = chat.IsCallableAgentBlocking(ca)
+				usePoll = chat.IsCallableAgentPoll(ca)
+				break
+			}
+		}
+
+		opts := &a2a.CallAgentOptions{PushConfig: pushConfig}
+		if !useBlocking {
+			blockingFalse := false
+			opts.Blocking = &blockingFalse
+			opts.Poll = &usePoll
+			if usePoll {
+				log.Printf("[CallAgent] Agent %s block=false poll=true，使用非阻塞+轮询", agentID)
+			} else {
+				log.Printf("[CallAgent] Agent %s block=false poll=false，仅发起不轮询", agentID)
+			}
+		}
+
+		if pushConfig != nil {
+			log.Printf("[CallAgent] Agent %s via A2A with push (callback_url 已注入): %s", agentID, a2aURL)
+		} else if noCallbackReason != "" {
+			log.Printf("[CallAgent] Agent %s via A2A (无 Push，原因: %s): %s", agentID, noCallbackReason, a2aURL)
+		} else {
+			log.Printf("[CallAgent] Agent %s via A2A: %s", agentID, a2aURL)
+		}
+		return a2a.CallAgentWithOptions(ctx, a2aURL, message, opts, h.logger)
 	}
 }
 

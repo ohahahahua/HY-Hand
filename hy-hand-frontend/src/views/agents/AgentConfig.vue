@@ -410,6 +410,10 @@
             <el-icon><ChatDotRound /></el-icon>
             对话测试
           </span>
+          <el-button text @click="rawDataDialogVisible = true" :disabled="messages.length === 0" title="查看对话未渲染的原始数据">
+            <el-icon><Document /></el-icon>
+            原始数据
+          </el-button>
           <el-button text @click="clearMessages">
             <el-icon><RefreshRight /></el-icon>
             清空对话
@@ -495,7 +499,7 @@
                           </span>
                         </div>
                         <transition name="tool-expand">
-                          <div class="tool-detail" v-show="(block as ToolBlock).expanded">
+                          <div class="tool-detail" v-show="(block as ToolBlock).expanded || (block as ToolBlock).status === 'calling'">
                             <div v-if="(block as ToolBlock).arguments?.trim()" class="tool-params-content">
                               <div class="tool-params-label">调用参数</div>
                               <pre class="tool-params-value">{{ formatToolArguments((block as ToolBlock).arguments || '') }}</pre>
@@ -534,6 +538,11 @@
         </div>
 
         <div class="chat-input">
+          <div class="chat-input-toolbar" v-if="mcpServers.length > 0 || callableAgents.length > 0">
+            <el-checkbox v-model="streamLlmForTools" :disabled="chatLoading" size="small">
+              工具调用时使用非流式（避免 arguments 流式传输慢）
+            </el-checkbox>
+          </div>
           <div class="chat-input-wrapper">
             <el-input
               v-model="inputMessage"
@@ -549,14 +558,15 @@
                 v-if="visionSupported && config.use_vision"
                 :auto-upload="false"
                 :show-file-list="false"
-                accept="image/png,image/jpeg,image/webp,image/gif"
-                :limit="4"
-                :on-change="(f: any) => handleChatImageSelect(f)"
+                multiple
+                accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,video/quicktime"
+                :limit="8"
+                :on-change="(f: any) => handleChatMediaSelect(f)"
               >
                 <el-button
                   class="append-icon-btn"
                   :disabled="chatLoading"
-                  title="添加图片"
+                  title="添加图片/视频（可多选）"
                 >
                   <el-badge :value="chatAttachments.length || undefined" :hidden="chatAttachments.length === 0" :max="9">
                     <el-icon><Link /></el-icon>
@@ -573,9 +583,18 @@
                 <el-icon><CircleClose /></el-icon>
               </el-button>
               <el-button
+                v-if="chatLoading"
+                type="danger"
+                @click="stopConversation"
+                title="停止生成"
+              >
+                <el-icon><VideoPause /></el-icon>
+                停止
+              </el-button>
+              <el-button
+                v-else
                 type="primary"
                 @click="sendMessage"
-                :loading="chatLoading"
                 :disabled="!inputMessage.trim() && chatAttachments.length === 0"
               >
                 <el-icon><Promotion /></el-icon>
@@ -586,6 +605,28 @@
       </div>
     </div>
   </div>
+
+  <!-- 对话原始数据弹框 -->
+  <el-dialog
+    v-model="rawDataDialogVisible"
+    title="对话原始数据（未渲染）"
+    width="80%"
+    class="raw-data-dialog"
+  >
+    <div class="raw-data-tabs">
+      <el-radio-group v-model="rawDataActiveTab" size="small">
+        <el-radio-button value="messages">messages（前端结构）</el-radio-button>
+        <el-radio-button value="history">history（API 请求体）</el-radio-button>
+      </el-radio-group>
+    </div>
+    <el-scrollbar height="480px" class="raw-data-scroll">
+      <pre class="raw-data-pre">{{ rawDataFormatted }}</pre>
+    </el-scrollbar>
+    <template #footer>
+      <el-button @click="copyRawData">复制</el-button>
+      <el-button type="primary" @click="rawDataDialogVisible = false">关闭</el-button>
+    </template>
+  </el-dialog>
 
   <!-- 能力编辑对话框 -->
   <el-dialog
@@ -649,7 +690,7 @@
         :key="ag.id"
         class="dialog-card"
         :class="{ selected: isCallableAgent(ag.id), disabled: ag.status !== 'running' }"
-        @click="toggleCallableAgent(ag)"
+        @click="ag.status === 'running' && toggleCallableAgent(ag)"
       >
         <div class="dialog-card-icon">
           <el-icon><UserFilled /></el-icon>
@@ -657,6 +698,22 @@
         <div class="dialog-card-info">
           <div class="dialog-card-name">{{ ag.name }}</div>
           <div class="dialog-card-desc">{{ ag.description || '无描述' }}</div>
+          <div v-if="isCallableAgent(ag.id)" class="dialog-card-block" @click.stop>
+            <el-select
+              :model-value="getCallableAgentMode(ag.id)"
+              placeholder="调用模式"
+              size="small"
+              style="width: 100%;"
+              @update:model-value="(v: string) => setCallableAgentMode(ag.id, v)"
+            >
+              <el-option value="block" label="同步阻塞" />
+              <el-option value="poll" label="非阻塞轮询" />
+              <el-option value="fire" label="仅发起不轮询" />
+            </el-select>
+            <div v-if="getCallableAgentMode(ag.id) === 'fire'" class="dialog-card-tip">
+              保存后若调用方为运行中 Agent，需重启该 Agent 后生效
+            </div>
+          </div>
         </div>
         <div class="dialog-card-status">
           <el-tag v-if="ag.status === 'running'" type="success" size="small">在线</el-tag>
@@ -1072,6 +1129,8 @@ interface CallableAgentConfig {
   id: string
   name: string
   description: string
+  block?: boolean  // true=同步阻塞（默认）, false=非阻塞
+  poll?: boolean  // block=false 时：true=轮询直到完成, false=仅发起不轮询
 }
 
 interface PromptParamConfig {
@@ -1978,7 +2037,27 @@ const publishDisabledReason = computed(() => {
 const messages = ref<ChatMessage[]>([])
 const inputMessage = ref('')
 const chatLoading = ref(false)
+// 工具调用时使用非流式：true=传 stream_llm:false，避免 arguments 流式过慢；默认 true
+const streamLlmForTools = ref(true)
 const chatScrollRef = ref()
+const rawDataDialogVisible = ref(false)
+const rawDataActiveTab = ref<'messages' | 'history'>('messages')
+const rawDataFormatted = computed(() => {
+  if (messages.value.length === 0) return '[]'
+  if (rawDataActiveTab.value === 'history') {
+    const history = buildHistoryForApi(messages.value, inputMessage.value)
+    return JSON.stringify(history, null, 2)
+  }
+  return JSON.stringify(messages.value, null, 2)
+})
+const copyRawData = async () => {
+  try {
+    await navigator.clipboard.writeText(rawDataFormatted.value)
+    ElMessage.success('已复制到剪贴板')
+  } catch {
+    ElMessage.error('复制失败')
+  }
+}
 const chatSessionId = ref('')
 
 // 视觉能力：根据所选 LLM 是否支持 vision
@@ -2011,15 +2090,15 @@ watch(
   { immediate: true }
 )
 
-// 选择聊天图片（转 base64）
-const handleChatImageSelect = (uploadFile: any) => {
+// 选择聊天图片/视频（转 base64），支持多选
+const handleChatMediaSelect = (uploadFile: any) => {
   const file = uploadFile?.raw
-  if (!file || chatAttachments.value.length >= 4) return
+  if (!file || chatAttachments.value.length >= 8) return
   const reader = new FileReader()
   reader.onload = () => {
     const data = (reader.result as string).split(',')[1]
     if (data) {
-      const mime = file.type || 'image/png'
+      const mime = file.type || (file.name?.match(/\.(mp4|webm|mov)$/i) ? 'video/mp4' : 'image/png')
       chatAttachments.value.push({ data, mime_type: mime })
     }
   }
@@ -2231,11 +2310,18 @@ const handleSave = async () => {
   try {
     // 1. 保存 Agent 基本配置（不含 MCP 绑定，绑定走独立 API）
     // 构建配置对象，仅当模型支持思考时才保存 enable_thinking
+    // callable_agents 需显式包含 block/poll，避免后端解析时 poll 缺失导致默认轮询
+    const callableAgentsToSave = callableAgents.value.map((a) => {
+      const item: Record<string, any> = { id: a.id, name: a.name, description: a.description || '' }
+      item.block = a.block !== false
+      if (a.block === false) item.poll = a.poll !== false
+      return item
+    })
     const saveConfig: Record<string, any> = {
       llm_config_id: config.llm_config_id,
       system_prompt: config.system_prompt,
       capabilities: capabilities.value,
-      callable_agents: callableAgents.value,
+      callable_agents: callableAgentsToSave,
       prompt_params: promptParams.value.map(normalizePromptParam),
     }
     if (thinkingCapability.value.mode !== ThinkingMode.NotSupported) {
@@ -2389,8 +2475,28 @@ const toggleCallableAgent = (ag: Agent) => {
     callableAgents.value.push({
       id: ag.id,
       name: ag.name,
-      description: ag.description || ''
+      description: ag.description || '',
+      block: true
     })
+  }
+}
+
+type CallableMode = 'block' | 'poll' | 'fire'
+const getCallableAgentMode = (agentId: string): CallableMode => {
+  const a = callableAgents.value.find(x => x.id === agentId)
+  if (!a || a.block !== false) return 'block'
+  return a.poll !== false ? 'poll' : 'fire'
+}
+
+const setCallableAgentMode = (agentId: string, mode: CallableMode) => {
+  const a = callableAgents.value.find(x => x.id === agentId)
+  if (!a) return
+  if (mode === 'block') {
+    a.block = true
+    delete a.poll
+  } else {
+    a.block = false
+    a.poll = mode === 'poll'
   }
 }
 
@@ -2613,12 +2719,46 @@ const saveCapability = () => {
 
 // 当前流式请求的 AbortController
 let currentStreamController: AbortController | null = null
+// 当前正在流式的 assistant 消息（用于 stop 时同步收尾，确保 history 含中止内容以便下次继续）
+let currentStreamingAssistantMsg: ChatMessage | null = null
+
+/** 结束 assistant 流式状态：结束 blocks、未完成 tool 标为已停止，符合主流「终止后保留部分内容继续对话」的逻辑 */
+const finishStreamingAssistant = (msg: ChatMessage) => {
+  for (const block of msg.blocks || []) {
+    if (block.type === 'thinking') {
+      ;(block as ThinkingBlock).streaming = false
+      ;(block as ThinkingBlock).expanded = false
+      if (!(block as ThinkingBlock).endTime) (block as ThinkingBlock).endTime = Date.now()
+    } else if (block.type === 'content') {
+      ;(block as ContentBlock).streaming = false
+    } else if (block.type === 'tool' && (block as ToolBlock).status === 'calling') {
+      const tb = block as ToolBlock
+      tb.status = 'done'
+      if (!tb.result && !tb.error) tb.result = '(已停止)'
+    }
+  }
+  msg.streaming = false
+}
 
 // 发送消息（测试对话 — SSE 流式）
 const sendMessage = async () => {
   const content = inputMessage.value.trim()
   const hasAttachments = config.use_vision && chatAttachments.value.length > 0
   if ((!content && !hasAttachments) || chatLoading.value) return
+
+  // 若存在未结束的流，先同步收尾再终止，确保 history 含已生成内容
+  if (currentStreamController) {
+    if (currentStreamingAssistantMsg) {
+      finishStreamingAssistant(currentStreamingAssistantMsg)
+      currentStreamingAssistantMsg = null
+    }
+    currentStreamController.abort()
+    currentStreamController = null
+    stopThinkingTimer()
+    chatLoading.value = false
+    messages.value = [...messages.value]
+    await nextTick()
+  }
 
   if (!config.llm_config_id) {
     ElMessage.warning('请先选择 LLM 配置')
@@ -2629,11 +2769,20 @@ const sendMessage = async () => {
   await ensureSession()
 
   // 添加用户消息（含附件时补充说明）
-  let displayContent = content || '(图片)'
+  const attachCount = chatAttachments.value.length
+  const imgCount = chatAttachments.value.filter((a) => a.mime_type?.startsWith('image/')).length
+  const vidCount = attachCount - imgCount
+  const attachLabel =
+    imgCount > 0 && vidCount > 0
+      ? `${imgCount} 张图片 ${vidCount} 个视频`
+      : imgCount > 0
+        ? `${imgCount} 张图片`
+        : `${vidCount} 个视频`
+  let displayContent = content || `(${attachLabel})`
   if (hasAttachments && content) {
-    displayContent = `${content} [${chatAttachments.value.length} 张图片]`
+    displayContent = `${content} [${attachLabel}]`
   } else if (hasAttachments) {
-    displayContent = `[${chatAttachments.value.length} 张图片]${content ? ' ' + content : ''}`
+    displayContent = `[${attachLabel}]${content ? ' ' + content : ''}`
   }
   messages.value.push({
     role: 'user',
@@ -2656,6 +2805,7 @@ const sendMessage = async () => {
     time: new Date().toLocaleTimeString()
   }
   messages.value.push(assistantMsg)
+  currentStreamingAssistantMsg = assistantMsg
   chatLoading.value = true
 
   // 构建多轮对话历史：包含 tool_calls 与 tool 结果（符合 OpenAI 规范）
@@ -2681,6 +2831,10 @@ const sendMessage = async () => {
   // 仅当模型支持思考时，传入 enable_thinking
   if (thinkingCapability.value.mode !== ThinkingMode.NotSupported) {
     testPayload.enable_thinking = thinkingEnabled.value
+  }
+  // streamLlmForTools=true 表示用户勾选「使用非流式」，则传 stream_llm: false
+  if (streamLlmForTools.value) {
+    testPayload.stream_llm = false
   }
   // 视觉：根据配置控制 fetch_media 与提示词；附件仅在有内容时传入
   if (visionSupported.value) {
@@ -2738,7 +2892,11 @@ const sendMessage = async () => {
         }
         assistantMsg.content += tokenContent // 累积完整内容用于历史
       }
-      // ===== tool_call: 工具调用开始 =====
+      // ===== thinking_done: 思考结束（在工具调用前单独发送） =====
+      else if (event.type === 'thinking_done') {
+        endStreamingThinkingBlock(blocks)
+      }
+      // ===== tool_call: 工具调用开始（来自 LLM 流 OnToolCallStart 或执行器） =====
       else if (event.type === 'tool_call') {
         endStreamingThinkingBlock(blocks)
         endStreamingContentBlock(blocks)
@@ -2749,25 +2907,63 @@ const sendMessage = async () => {
           const lower = lastContentBlock.content.toLowerCase()
           if (lower.includes('tool_code') || lower.includes('call_agent') || lower.includes('"action"')) {
             lastContentBlock.content = ''
-            // 同步清理 assistantMsg.content
             assistantMsg.content = ''
           }
         }
 
-        blocks.push({
-          type: 'tool',
-          toolName: event.data.tool_name || '',
-          toolCallContent: event.data.content || '',
-          mcpServerId: event.data.mcp_server_id || event.data.server_id || '',
-          toolId: event.data.tool_id,
-          arguments: event.data.arguments,
-          agentId: event.data.agent_id,
-          status: 'calling',
-          expanded: false,
-          traceId: event.data.trace_id,
-          spanId: event.data.span_id,
-          parentSpanId: event.data.parent_span_id,
-        } as ToolBlock)
+        const toolId = event.data.tool_id
+        const toolName = event.data.tool_name || ''
+        let existing = toolId ? blocks.find((b): b is ToolBlock => b.type === 'tool' && (b as ToolBlock).toolId === toolId) : null
+        if (!existing && (toolId || toolName)) {
+          // OnToolCallStart 可能用空 tool_id 创建，用最后处于 calling 且缺 tool_id 或缺 arguments 的块兜底
+          const pending = [...blocks].reverse().find((b): b is ToolBlock =>
+            b.type === 'tool' && (b as ToolBlock).status === 'calling' &&
+            (!(b as ToolBlock).toolId || (b as ToolBlock).toolId === toolId) &&
+            (!toolName || (b as ToolBlock).toolName === toolName || !(b as ToolBlock).toolName)
+          ) as ToolBlock | undefined
+          if (pending) existing = pending
+        }
+        if (existing) {
+          if (toolId) existing.toolId = toolId
+          if (toolName) existing.toolName = toolName
+          if (event.data.content != null) existing.toolCallContent = event.data.content
+          if (event.data.arguments !== undefined) existing.arguments = event.data.arguments
+          if (event.data.mcp_server_id != null || event.data.server_id != null) existing.mcpServerId = event.data.mcp_server_id || event.data.server_id || ''
+          if (event.data.agent_id != null) existing.agentId = event.data.agent_id
+        } else {
+          blocks.push({
+            type: 'tool',
+            toolName,
+            toolCallContent: event.data.content || '',
+            mcpServerId: event.data.mcp_server_id || event.data.server_id || '',
+            toolId,
+            arguments: event.data.arguments,
+            agentId: event.data.agent_id,
+            status: 'calling',
+            expanded: false,
+            traceId: event.data.trace_id,
+            spanId: event.data.span_id,
+            parentSpanId: event.data.parent_span_id,
+          } as ToolBlock)
+        }
+      }
+      // ===== plan_progress: create_plan 步骤进度，更新展示避免长时间只显示「执行中」 =====
+      else if (event.type === 'plan_progress') {
+        const toolId = event.data.tool_id
+        const content = event.data.content || ''
+        const meta = event.data.metadata || {}
+        const step = meta.step
+        const total = meta.total
+        const progressText = content || (typeof step === 'number' && typeof total === 'number' ? `步骤 ${step}/${total} 执行中` : '执行计划中')
+        for (let i = blocks.length - 1; i >= 0; i--) {
+          const b = blocks[i]
+          if (b.type !== 'tool' || (b as ToolBlock).status !== 'calling') continue
+          const tb = b as ToolBlock
+          if (tb.toolName === 'create_plan' && (toolId ? tb.toolId === toolId : true)) {
+            tb.toolCallContent = progressText
+            break
+          }
+        }
       }
       // ===== tool_result: 工具调用完成（优先按 tool_id 精确匹配，避免 create_plan 等一直显示执行中） =====
       else if (event.type === 'tool_result') {
@@ -2782,6 +2978,7 @@ const sendMessage = async () => {
             tb.status = 'done'
             tb.result = event.data.content
             tb.durationMs = event.data.duration_ms
+            tb.expanded = true // 完成后保持展开以显示结果
             break
           }
         }
@@ -2799,6 +2996,7 @@ const sendMessage = async () => {
             tb.status = 'error'
             tb.error = event.data.error
             tb.durationMs = event.data.duration_ms
+            tb.expanded = true // 失败后保持展开以显示错误
             break
           }
         }
@@ -2873,26 +3071,15 @@ const sendMessage = async () => {
       chatLoading.value = false
       messages.value = [...messages.value]
     },
-    // onDone
-    () => {
+    // onDone(ctrl) - 仅当 ctrl 仍为当前流时清理，避免旧流 onDone 误清空新流控制器
+    (ctrl) => {
       stopThinkingTimer()
-      // 结束所有正在流式的 block
-      for (const block of assistantMsg.blocks || []) {
-        if (block.type === 'thinking') {
-          ;(block as ThinkingBlock).streaming = false
-          ;(block as ThinkingBlock).expanded = false // 完成后自动折叠
-          if (!(block as ThinkingBlock).endTime) {
-            ;(block as ThinkingBlock).endTime = Date.now()
-          }
-        } else if (block.type === 'content') {
-          ;(block as ContentBlock).streaming = false
-        } else if (block.type === 'tool' && (block as ToolBlock).status === 'calling') {
-          ;(block as ToolBlock).status = 'done'
-        }
-      }
-      assistantMsg.streaming = false
+      finishStreamingAssistant(assistantMsg)
       chatLoading.value = false
-      currentStreamController = null
+      if (currentStreamController === ctrl) {
+        currentStreamController = null
+        if (currentStreamingAssistantMsg === assistantMsg) currentStreamingAssistantMsg = null
+      }
       messages.value = [...messages.value]
       nextTick(() => scrollToBottomIfNear())
 
@@ -2902,9 +3089,30 @@ const sendMessage = async () => {
   )
 }
 
+// 停止当前对话生成（同步收尾 assistant，符合主流「保留部分内容继续对话」逻辑）
+const stopConversation = () => {
+  if (currentStreamingAssistantMsg) {
+    finishStreamingAssistant(currentStreamingAssistantMsg)
+    currentStreamingAssistantMsg = null
+  }
+  if (currentStreamController) {
+    currentStreamController.abort()
+    currentStreamController = null
+  }
+  stopThinkingTimer()
+  chatLoading.value = false
+  messages.value = [...messages.value]
+  nextTick(() => scrollToBottomIfNear())
+  saveMessages()
+}
+
 // 清空对话
 const clearMessages = () => {
   stopThinkingTimer()
+  if (currentStreamController) {
+    currentStreamController.abort()
+    currentStreamController = null
+  }
   messages.value = []
   chatSessionId.value = '' // 重置，下次发消息时会创建新会话
 }
@@ -3152,6 +3360,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 0 16px;
   border-bottom: 1px solid #e4e7ed;
   background: #fff;
@@ -4147,6 +4356,21 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
+.dialog-card-block {
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.dialog-card-block .el-switch {
+  --el-switch-font-size: 12px;
+}
+
+.dialog-card-tip {
+  margin-top: 4px;
+  font-size: 11px;
+  color: #909399;
+}
+
 .dialog-card-status {
   flex-shrink: 0;
 }
@@ -4292,5 +4516,25 @@ onUnmounted(() => {
   .message-content {
     max-width: 85%;
   }
+}
+
+/* 对话原始数据弹框 */
+.raw-data-tabs {
+  margin-bottom: 12px;
+}
+.raw-data-scroll {
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  background: #1e1e1e;
+}
+.raw-data-pre {
+  margin: 0;
+  padding: 16px;
+  font-family: 'SF Mono', 'Monaco', 'Menlo', 'Consolas', monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #d4d4d4;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 </style>

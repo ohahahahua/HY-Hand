@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,10 +44,18 @@ type AgentBootstrapConfig struct {
 
 // MCPServerBootstrap MCP Server 启动信息
 type MCPServerBootstrap struct {
-	ID    string             `json:"id"`
-	Name  string             `json:"name"`
-	URL   string             `json:"url"`
-	Tools []MCPToolBootstrap `json:"tools"`
+	ID              string             `json:"id"`
+	Name            string             `json:"name"`
+	URL             string             `json:"url"`
+	Tools           []MCPToolBootstrap `json:"tools"`
+	ToolPolicies    *MCPToolPolicies   `json:"tool_policies,omitempty"`
+	UseRenderTools  bool               `json:"use_render_tools,omitempty"`
+}
+
+// MCPToolPolicies 工具白名单（与配置的 llm_tools/render_tools 对应）
+type MCPToolPolicies struct {
+	LLMTools    []string `json:"llm_tools,omitempty"`
+	RenderTools []string `json:"render_tools,omitempty"`
 }
 
 // MCPToolBootstrap MCP 工具启动信息
@@ -198,8 +208,8 @@ func main() {
 	// 设置 HTTP 路由
 	mux := http.NewServeMux()
 
-	// A2A JSON-RPC 端点
-	mux.Handle("/a2a", a2aServer.GetHTTPHandler())
+	// A2A JSON-RPC 端点（包装以记录 callback_url 接收情况）
+	mux.Handle("/a2a", a2aPushConfigLoggingMiddleware(a2aServer.GetHTTPHandler(), agentID, log))
 
 	// AgentCard 端点（用于服务发现）
 	mux.Handle("/.well-known/agent-card.json", a2aServer.GetCardHandler())
@@ -214,7 +224,7 @@ func main() {
 	})
 
 	// 兼容旧的 /a2a/message 端点（用于 Traefik 路由）
-	mux.Handle("/a2a/message", a2aServer.GetHTTPHandler())
+	mux.Handle("/a2a/message", a2aPushConfigLoggingMiddleware(a2aServer.GetHTTPHandler(), agentID, log))
 
 	// Chat API（供前端直接调用或主服务内部调用，支持流式 + 多轮）
 	mux.HandleFunc("/api/chat", func(w http.ResponseWriter, r *http.Request) {
@@ -353,6 +363,7 @@ func main() {
 		}
 		cfg := handler.BuildChatConfigWithSystemPrompt(llmHistory, overridePrompt)
 		cfg.SessionID = req.SessionID
+		cfg.CallAgentFn = handler.BuildCallAgentFn(req.SessionID) // 有 session 时注入 callback_url，与实际调用场景一致
 
 		if useStream {
 			// SSE 流式响应（自定义执行，保证会话消息可持久化）
@@ -373,12 +384,24 @@ func main() {
 				fmt.Fprintf(w, "data: %s\n\n", string(payload))
 				flusher.Flush()
 			}
+			// 用 channel 解耦 step 写入，避免慢客户端阻塞 LLM 流读取
+			stepCh := make(chan chat.Step, 64)
+			done := make(chan struct{})
+			go func() {
+				for step := range stepCh {
+					writeEvent(step.Type, step)
+				}
+				close(done)
+			}()
 			cfg.OnStep = func(step chat.Step) {
-				writeEvent(step.Type, step)
+				stepCh <- step
 			}
 			writeEvent("session", map[string]string{"session_id": req.SessionID})
 
 			result, execErr := chat.ExecuteChat(r.Context(), cfg, req.Message)
+			close(stepCh)
+			<-done
+
 			if execErr != nil {
 				writeEvent("error", map[string]string{"error": execErr.Error()})
 				writeEvent("done", map[string]interface{}{})
@@ -533,6 +556,42 @@ func appendSessionExchange(monSvc *monitoring.Service, sessionID, userMessage, a
 		return err
 	}
 	return monSvc.SaveSessionMessages(sessionID, encoded)
+}
+
+// a2aPushConfigLoggingMiddleware 包装 A2A handler，在收到带 PushConfig 的请求时打日志
+// [做什么] 便于排查：被调方是否收到 callback_url
+func a2aPushConfigLoggingMiddleware(next http.Handler, agentID string, log logger.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			next.ServeHTTP(w, r)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+
+		// 解析 JSON，仅检查 params.configuration.pushNotificationConfig
+		var req struct {
+			Method string `json:"method"`
+			Params *struct {
+				Config *struct {
+					PushConfig *struct {
+						URL string `json:"url"`
+					} `json:"pushNotificationConfig"`
+				} `json:"configuration"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(body, &req) == nil && req.Params != nil && req.Params.Config != nil && req.Params.Config.PushConfig != nil && req.Params.Config.PushConfig.URL != "" {
+			log.Info("被调方收到带 callback_url 的请求: agent=%s url=%s", agentID, req.Params.Config.PushConfig.URL)
+		} else {
+			log.Info("被调方收到请求（无 callback_url）: agent=%s method=%s", agentID, req.Method)
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 func ensureChatSession(monSvc *monitoring.Service, sessionID, agentID string) (string, bool, error) {
@@ -756,6 +815,26 @@ func NewAgentMessageHandler(id, name string, llmClient llm.Client, llmConfigInfo
 	return h
 }
 
+// allowToolByPolicies 按 tool_policies 白名单判断工具是否允许（与 agent_handler 的 allowToolForLLM/allowToolForRender 逻辑一致）
+func allowToolByPolicies(toolName string, p *MCPToolPolicies, useRenderTools bool) bool {
+	if p == nil {
+		return true
+	}
+	list := p.LLMTools
+	if useRenderTools {
+		list = p.RenderTools
+	}
+	if len(list) == 0 {
+		return true // 白名单为空时默认允许所有
+	}
+	for _, n := range list {
+		if n == toolName {
+			return true
+		}
+	}
+	return false
+}
+
 // initMCPTools 从 bootstrap 配置初始化 MCP 工具
 // 为每个 MCP Server 创建客户端，并将其工具注册到工具列表
 // 如果 bootstrap 中工具列表为空，会实时向 MCP Server 发 tools/list 获取
@@ -770,7 +849,7 @@ func (h *AgentMessageHandler) initMCPTools(servers []MCPServerBootstrap) {
 		client := mcp.NewMCPClientWithTimeout(srv.URL, 60*time.Second)
 		h.mcpClients[srv.URL] = client
 
-		// 获取工具列表：优先用 bootstrap 带回的，为空则实时发现
+		// 获取工具列表：优先用 bootstrap 带回的（已按配置过滤），为空则实时发现
 		tools := srv.Tools
 		if len(tools) == 0 {
 			h.logger.Info("MCP Server '%s' bootstrap tools empty, discovering via tools/list...", srv.Name)
@@ -779,15 +858,17 @@ func (h *AgentMessageHandler) initMCPTools(servers []MCPServerBootstrap) {
 				h.logger.Error("MCP Server '%s' (%s) tool discovery failed: %v", srv.Name, srv.URL, err)
 				continue
 			}
-			// 将 mcp.ToolInfo 转换为 MCPToolBootstrap
+			// 按配置的 tool_policies 过滤，与页面 loadMCPToolsForAgent 行为一致
 			for _, t := range discovered {
-				tools = append(tools, MCPToolBootstrap{
-					Name:        t.Name,
-					Description: t.Description,
-					InputSchema: t.InputSchema,
-				})
+				if allowToolByPolicies(t.Name, srv.ToolPolicies, srv.UseRenderTools) {
+					tools = append(tools, MCPToolBootstrap{
+						Name:        t.Name,
+						Description: t.Description,
+						InputSchema: t.InputSchema,
+					})
+				}
 			}
-			h.logger.Info("MCP Server '%s' discovered %d tools via tools/list", srv.Name, len(tools))
+			h.logger.Info("MCP Server '%s' discovered %d tools via tools/list (after policy filter: %d)", srv.Name, len(discovered), len(tools))
 		}
 
 		h.logger.Info("MCP client registered: %s (%s, %d tools)", srv.Name, srv.URL, len(tools))
@@ -1002,17 +1083,78 @@ func (h *AgentMessageHandler) preRenderSystemPrompt(ctx context.Context, userMes
 	return result, nil
 }
 
-// callAgent 通过 A2A 协议调用其他 Agent
-func (h *AgentMessageHandler) callAgent(ctx context.Context, targetAgentID, message string) (string, error) {
-	agentURL := fmt.Sprintf("http://agent-%s:8080/a2a", targetAgentID)
-	h.logger.Info("Calling agent via A2A: %s -> %s", targetAgentID, agentURL)
+// BuildCallAgentFn 根据 sessionID 构建 call_agent 闭包：有 callback_url 时注入 PushConfig，与实际调用场景一致
+// [做什么] /api/chat 和 A2A 场景共用：session 有 callback_url 则用 Push，被调方不支持时自动降级
+func (h *AgentMessageHandler) BuildCallAgentFn(sessionID string) chat.CallAgentFunc {
+	return func(ctx context.Context, targetAgentID, message string) (string, error) {
+		return h.callAgentWithOptionalPush(ctx, targetAgentID, message, sessionID)
+	}
+}
 
-	result, err := a2apkg.CallAgent(ctx, agentURL, message, h.logger)
-	if err != nil {
-		return "", fmt.Errorf("failed to send message: %w", err)
+// callAgentWithOptionalPush 根据 session 的 callback_url 决定是否使用 Push，按 callableAgents 的 block 配置决定是否非阻塞+轮询
+func (h *AgentMessageHandler) callAgentWithOptionalPush(ctx context.Context, targetAgentID, message, sessionID string) (string, error) {
+	agentURL := fmt.Sprintf("http://agent-%s:8080/a2a", targetAgentID)
+
+	var pushConfig *a2a.PushConfig
+	if sessionID != "" && h.monitoringService != nil {
+		session, err := h.monitoringService.GetSession(sessionID)
+		if err == nil && session != nil && session.Metadata != nil {
+			if callbackURL, ok := session.Metadata["callback_url"].(string); ok && callbackURL != "" {
+				pushConfig = &a2a.PushConfig{URL: callbackURL}
+				if token, ok := session.Metadata["callback_token"].(string); ok && token != "" {
+					pushConfig.Token = token
+				}
+				if authScheme, ok := session.Metadata["callback_auth_scheme"].(string); ok && authScheme != "" {
+					if authCredentials, ok := session.Metadata["callback_auth_credentials"].(string); ok && authCredentials != "" {
+						pushConfig.Auth = &a2a.PushAuthInfo{
+							Schemes:     []string{authScheme},
+							Credentials: authCredentials,
+						}
+					}
+				}
+				h.logger.Info("容器 call_agent 使用 callback_url: session=%s url=%s", sessionID, callbackURL)
+			}
+		}
 	}
 
-	return result, nil
+	useBlocking := true
+	usePoll := true
+	for _, ca := range h.callableAgents {
+		if ca.ID == targetAgentID {
+			useBlocking = chat.IsCallableAgentBlocking(ca)
+			usePoll = chat.IsCallableAgentPoll(ca)
+			break
+		}
+	}
+
+	opts := &a2apkg.CallAgentOptions{PushConfig: pushConfig}
+	if !useBlocking {
+		blockingFalse := false
+		opts.Blocking = &blockingFalse
+		opts.Poll = &usePoll
+		if usePoll {
+			h.logger.Info("容器 call_agent block=false poll=true: %s，非阻塞+轮询", targetAgentID)
+		} else {
+			h.logger.Info("容器 call_agent block=false poll=false: %s，仅发起不轮询", targetAgentID)
+		}
+	}
+
+	result, err := a2apkg.CallAgentWithOptions(ctx, agentURL, message, opts, h.logger)
+	if err == nil {
+		h.logger.Info("Calling agent via A2A: %s -> %s", targetAgentID, agentURL)
+		return result, nil
+	}
+	if errors.Is(err, a2a.ErrPushNotificationNotSupported) && pushConfig != nil {
+		h.logger.Info("被调方不支持 Push，降级为同步调用: %s", targetAgentID)
+		opts.PushConfig = nil
+		return a2apkg.CallAgentWithOptions(ctx, agentURL, message, opts, h.logger)
+	}
+	return "", fmt.Errorf("failed to send message: %w", err)
+}
+
+// callAgent 默认实现（无 session 时使用，保持向后兼容）
+func (h *AgentMessageHandler) callAgent(ctx context.Context, targetAgentID, message string) (string, error) {
+	return h.callAgentWithOptionalPush(ctx, targetAgentID, message, "")
 }
 
 func getString(m map[string]interface{}, key string) string {

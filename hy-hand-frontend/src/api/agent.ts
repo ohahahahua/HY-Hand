@@ -50,7 +50,7 @@ export const agentApi = {
     session_id?: string;
     system_prompt?: string;
     history?: Array<{ role: string; content: string }>;
-    callable_agents?: Array<{ id: string; name: string; description: string }>;
+    callable_agents?: Array<{ id: string; name: string; description: string; block?: boolean; poll?: boolean }>;
     prompt_params?: Array<Record<string, any>>;
     enable_thinking?: boolean;
   }) {
@@ -70,11 +70,12 @@ export const agentApi = {
       prompt_params?: Array<Record<string, any>>
       enable_thinking?: boolean  // 是否开启深度思考（仅模型支持时有效）
       use_vision?: boolean      // 是否使用视觉能力（需模型支持）
-      attachments?: Array<{ data: string; mime_type: string }>  // 图片附件 base64
+      attachments?: Array<{ data: string; mime_type: string }>  // 图片/视频附件 base64
+      stream_llm?: boolean     // 是否流式调用 LLM，默认 true；false 时一次性返回，可避免 tool_call arguments 流式过慢
     },
     onEvent: (event: { type: string; data: any }) => void,
     onError?: (error: Error) => void,
-    onDone?: () => void
+    onDone?: (ctrl: AbortController) => void
   ): AbortController {
     const controller = new AbortController()
     const baseURL = import.meta.env.VITE_API_BASE_URL || '/api'
@@ -116,7 +117,7 @@ export const agentApi = {
                 if (currentEvent === 'done') {
                   if (!doneEmitted) {
                     doneEmitted = true
-                    onDone?.()
+                    onDone?.(controller)
                   }
                 } else if (currentEvent) {
                   onEvent({ type: currentEvent, data })
@@ -131,11 +132,13 @@ export const agentApi = {
 
         // 流结束兜底：确保 onDone 至少被调用一次
         if (!doneEmitted) {
-          onDone?.()
+          onDone?.(controller)
         }
       })
       .catch((err) => {
-        if (err.name !== 'AbortError') {
+        if (err.name === 'AbortError') {
+          onDone?.(controller)
+        } else {
           onError?.(err)
         }
       })

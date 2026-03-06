@@ -18,11 +18,15 @@ type Service struct {
 
 // SessionSummary 会话级任务摘要
 type SessionSummary struct {
-	SessionID  string    `json:"session_id"`
-	TaskCount  int64     `json:"task_count"`
-	StartTime  time.Time `json:"start_time"`
-	LastTime   time.Time `json:"last_time"`
-	LastStatus string    `json:"last_status"`
+	SessionID        string    `json:"session_id"`
+	TaskCount        int64     `json:"task_count"`
+	StartTime        time.Time `json:"start_time"`
+	LastTime         time.Time `json:"last_time"`
+	LastStatus       string    `json:"last_status"`
+	UsedTokens       int     `json:"used_tokens"`        // 该会话 LLM 调用 total_tokens 之和
+	MaxContextTokens int     `json:"max_context_tokens"` // Agent 配置阈值，默认 32000
+	TokenPercent     float64 `json:"token_percent"`     // used/max*100
+	TokenEstimated   bool    `json:"token_estimated"`    // true 时 used 来自 messages 估算（llm_calls 无记录）
 }
 
 // SessionGraphNode 会话图节点
@@ -79,6 +83,110 @@ func (s *Service) GetSession(sessionID string) (*models.Session, error) {
 		return nil, err
 	}
 	return &session, nil
+}
+
+// SessionTokenStats 会话 Token 用量统计
+// [做什么] 供前端监控「已用 token / 预期 token」占比，便于判断是否会触发上下文总结
+type SessionTokenStats struct {
+	UsedTokens       int     `json:"used_tokens"`        // 该会话下所有 LLM 调用的 total_tokens 之和
+	MaxContextTokens int     `json:"max_context_tokens"` // Agent 配置的 max_context_tokens，默认 32000
+	Percent          float64 `json:"percent"`            // used/max*100，>=100 表示已超阈值
+	Estimated        bool    `json:"estimated"`          // true 时 used 来自 sessions.messages 启发式估算（因 llm_calls 无记录）
+}
+
+// estimateTokensFromMessages 从 ChatMessage[] 估算 token 数（与 executor.estimateTokensForMessages 逻辑一致）
+// [关键逻辑] 中英混合约 2 字/token；content_parts、tool_calls 计入
+func estimateTokensFromMessages(data []byte) int {
+	if len(data) == 0 || string(data) == "null" {
+		return 0
+	}
+	var arr []map[string]interface{}
+	if err := json.Unmarshal(data, &arr); err != nil {
+		return 0
+	}
+	sum := 0
+	for _, m := range arr {
+		n := 0
+		if c, ok := m["content"].(string); ok {
+			n += len([]rune(c))
+		}
+		if parts, ok := m["content_parts"].([]interface{}); ok {
+			for _, p := range parts {
+				if pm, ok := p.(map[string]interface{}); ok {
+					if t, ok := pm["text"].(string); ok {
+						n += len([]rune(t))
+					}
+				}
+			}
+		}
+		if tcs, ok := m["tool_calls"].([]interface{}); ok {
+			for _, tc := range tcs {
+				if tm, ok := tc.(map[string]interface{}); ok {
+					if name, ok := tm["name"].(string); ok {
+						n += 4 + len([]rune(name))
+					}
+					if fn, ok := tm["function"].(map[string]interface{}); ok {
+						if args, ok := fn["arguments"].(string); ok {
+							n += len([]rune(args))
+						}
+					}
+				}
+			}
+		}
+		if n <= 0 {
+			n = 4
+		}
+		sum += (n + 1) / 2
+	}
+	return sum
+}
+
+// GetSessionTokenStats 获取会话的 Token 用量与预期阈值
+// [关键逻辑] 优先从 llm_calls 聚合；无记录时从 sessions.messages 启发式估算（常见于容器/代理场景未落库）
+func (s *Service) GetSessionTokenStats(sessionID string) (*SessionTokenStats, error) {
+	var used int
+	err := s.db.Raw(`
+		SELECT COALESCE(SUM(lc.total_tokens), 0)
+		FROM task_executions te
+		JOIN llm_calls lc ON lc.task_id = te.task_id
+		WHERE te.session_id = ?
+	`, sessionID).Scan(&used).Error
+	if err != nil {
+		return nil, err
+	}
+
+	var session models.Session
+	if err := s.db.Select("agent_id", "messages").First(&session, "id = ?", sessionID).Error; err != nil {
+		return nil, err
+	}
+
+	estimated := false
+	if used == 0 && len(session.Messages) > 0 {
+		used = estimateTokensFromMessages(session.Messages)
+		estimated = used > 0
+	}
+
+	maxContext := 32000
+	if session.AgentID != "" {
+		var agent models.Agent
+		if err := s.db.Select("config").First(&agent, "id = ?", session.AgentID).Error; err == nil {
+			if mct, ok := agent.Config["max_context_tokens"].(float64); ok && mct > 0 {
+				maxContext = int(mct)
+			}
+		}
+	}
+
+	percent := 0.0
+	if maxContext > 0 {
+		percent = float64(used) / float64(maxContext) * 100
+	}
+
+	return &SessionTokenStats{
+		UsedTokens:       used,
+		MaxContextTokens: maxContext,
+		Percent:          percent,
+		Estimated:        estimated,
+	}, nil
 }
 
 // UpdateSessionMetadata 更新会话的 Metadata
@@ -407,7 +515,20 @@ func (s *Service) ListSessions(limit, offset int) ([]SessionSummary, int64, erro
 			       WHERE te2.session_id = te.session_id
 			       ORDER BY te2.start_time DESC
 			       LIMIT 1
-			   ), '') AS last_status
+			   ), '') AS last_status,
+			   COALESCE((
+			       SELECT SUM(lc.total_tokens)
+			       FROM task_executions te2
+			       JOIN llm_calls lc ON lc.task_id = te2.task_id
+			       WHERE te2.session_id = te.session_id
+			   ), 0)::int AS used_tokens,
+			   COALESCE(NULLIF((
+			       SELECT (a.config->>'max_context_tokens')::int
+			       FROM sessions ss
+			       LEFT JOIN agents a ON a.id = ss.agent_id
+			       WHERE ss.id = te.session_id
+			       LIMIT 1
+			   ), 0), 32000) AS max_context_tokens
 		FROM task_executions te
 		WHERE te.session_id <> ''
 		GROUP BY te.session_id
@@ -420,10 +541,41 @@ func (s *Service) ListSessions(limit, offset int) ([]SessionSummary, int64, erro
 
 	for rows.Next() {
 		var item SessionSummary
-		if err := rows.Scan(&item.SessionID, &item.TaskCount, &item.StartTime, &item.LastTime, &item.LastStatus); err != nil {
+		if err := rows.Scan(&item.SessionID, &item.TaskCount, &item.StartTime, &item.LastTime, &item.LastStatus, &item.UsedTokens, &item.MaxContextTokens); err != nil {
 			return nil, 0, err
 		}
+		if item.MaxContextTokens > 0 {
+			item.TokenPercent = float64(item.UsedTokens) / float64(item.MaxContextTokens) * 100
+		}
 		sessions = append(sessions, item)
+	}
+
+	// 当 llm_calls 无记录时，从 sessions.messages 估算（常见于容器/代理场景）
+	var zeroIDs []string
+	for _, item := range sessions {
+		if item.UsedTokens == 0 {
+			zeroIDs = append(zeroIDs, item.SessionID)
+		}
+	}
+	if len(zeroIDs) > 0 {
+		var sessList []models.Session
+		if err := s.db.Select("id", "messages").Where("id IN ?", zeroIDs).Find(&sessList).Error; err == nil {
+			estByID := make(map[string]int)
+			for _, sess := range sessList {
+				if est := estimateTokensFromMessages([]byte(sess.Messages)); est > 0 {
+					estByID[sess.ID] = est
+				}
+			}
+			for i := range sessions {
+				if est, ok := estByID[sessions[i].SessionID]; ok {
+					sessions[i].UsedTokens = est
+					sessions[i].TokenEstimated = true
+					if sessions[i].MaxContextTokens > 0 {
+						sessions[i].TokenPercent = float64(est) / float64(sessions[i].MaxContextTokens) * 100
+					}
+				}
+			}
+		}
 	}
 
 	return sessions, total, nil

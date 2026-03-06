@@ -42,7 +42,7 @@ func (h *MonitoringHandler) CreateSession(c *gin.Context) {
 	c.JSON(http.StatusCreated, session)
 }
 
-// GetSession 获取会话详情
+// GetSession 获取会话详情（含 token 用量统计）
 func (h *MonitoringHandler) GetSession(c *gin.Context) {
 	sessionID := c.Param("session_id")
 	session, err := h.monitoringService.GetSession(sessionID)
@@ -50,7 +50,14 @@ func (h *MonitoringHandler) GetSession(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Session not found"})
 		return
 	}
-	c.JSON(http.StatusOK, session)
+	resp := gin.H{}
+	if data, err := json.Marshal(session); err == nil {
+		_ = json.Unmarshal(data, &resp)
+	}
+	if stats, err := h.monitoringService.GetSessionTokenStats(sessionID); err == nil {
+		resp["token_stats"] = stats
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // UpdateSessionMetadata 更新会话 Metadata

@@ -263,13 +263,16 @@ func (c *GeminiClient) buildGenaiConfig(systemInstruction *genai.Content, tools 
 		cfg.ThinkingConfig = tc
 	}
 
-	// 工具声明
+	// 工具声明（Gemini 要求 name 以字母/下划线开头，仅含 a-zA-Z0-9_.:-，最长 64）
 	if len(tools) > 0 {
 		decls := make([]*genai.FunctionDeclaration, 0, len(tools))
-		for _, t := range tools {
+		for i, t := range tools {
 			params := t.Parameters
 			if params == nil {
 				params = map[string]interface{}{"type": "object", "properties": map[string]interface{}{}}
+			}
+			if geminiDebug() {
+				log.Printf("[Gemini] tool[%d] name=%q (len=%d)", i, t.Name, len(t.Name))
 			}
 			decls = append(decls, &genai.FunctionDeclaration{
 				Name:                 t.Name,
@@ -453,6 +456,18 @@ func (c *GeminiClient) ChatWithToolsStream(ctx context.Context, messages []llm.M
 	chunkCount := 0
 	var chunkStats []string    // 用于空输出时诊断
 	var lastThoughtSig []byte // 跨 chunk 保留，供后续 FunctionCall Part 使用
+	var hadThought bool
+	var emittedThinkingDone bool
+
+	emitThinkingDoneIfNeeded := func() {
+		if emittedThinkingDone || !hadThought {
+			return
+		}
+		emittedThinkingDone = true
+		if callbacks != nil && callbacks.OnThinkingDone != nil {
+			callbacks.OnThinkingDone()
+		}
+	}
 
 	for resp, err := range c.genaiClient.Models.GenerateContentStream(ctx, model, contents, cfg) {
 		if err != nil {
@@ -517,18 +532,23 @@ func (c *GeminiClient) ChatWithToolsStream(ctx context.Context, messages []llm.M
 				if len(p.ThoughtSignature) > 0 {
 					lastThoughtSig = p.ThoughtSignature
 				}
-				if p.Text != "" && callbacks != nil && callbacks.OnThinking != nil {
-					callbacks.OnThinking(p.Text)
+				if p.Text != "" {
+					hadThought = true
+					if callbacks != nil && callbacks.OnThinking != nil {
+						callbacks.OnThinking(p.Text)
+					}
 				}
 				continue
 			}
 			if p.Text != "" {
+				emitThinkingDoneIfNeeded()
 				contentBuilder.WriteString(p.Text)
 				if callbacks != nil && callbacks.OnToken != nil {
 					callbacks.OnToken(p.Text)
 				}
 			}
 			if p.FunctionCall != nil {
+				emitThinkingDoneIfNeeded()
 				if toolCallMap == nil {
 					toolCallMap = make(map[int]*genaiStreamToolCall)
 				}
@@ -541,14 +561,28 @@ func (c *GeminiClient) ChatWithToolsStream(ctx context.Context, messages []llm.M
 				if len(sig) == 0 && len(lastThoughtSig) > 0 {
 					sig = lastThoughtSig
 				}
-				toolCallMap[idx] = &genaiStreamToolCall{
+				tc := &genaiStreamToolCall{
 					ID:               id,
 					Name:             p.FunctionCall.Name,
 					Args:             p.FunctionCall.Args,
 					ThoughtSignature: sig,
 				}
+				toolCallMap[idx] = tc
+				if callbacks != nil && callbacks.OnToolCallStart != nil {
+					argsBytes, _ := json.Marshal(tc.Args)
+					callbacks.OnToolCallStart(llm.ToolCall{
+						ID:        tc.ID,
+						Name:      tc.Name,
+						Arguments: string(argsBytes),
+					})
+				}
 			}
 		}
+	}
+
+	// 诊断：流式接收完成时机
+	if toolCallMap != nil && len(toolCallMap) > 0 {
+		log.Printf("[Gemini Stream] 流式接收完成 tool_calls=%d", len(toolCallMap))
 	}
 
 	// 空输出时打印 chunk 统计，便于排查

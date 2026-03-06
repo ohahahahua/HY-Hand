@@ -34,8 +34,8 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 	r.Use(middleware.CORS())         // 跨域处理
 	r.Use(middleware.ErrorHandler()) // 错误处理
 
-	// 速率限制：每分钟 100 个请求
-	rateLimiter := middleware.NewRateLimiter(100, time.Minute)
+	// 速率限制：每分钟 200 个请求
+	rateLimiter := middleware.NewRateLimiter(200, time.Minute)
 	r.Use(rateLimiter.Middleware())
 
 	// 初始化服务

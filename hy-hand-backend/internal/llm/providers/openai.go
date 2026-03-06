@@ -160,6 +160,25 @@ func buildOpenAIContent(msg llm.Message) interface{} {
 	return msg.Content
 }
 
+// hasOSSURLInMessages 检查消息中是否包含 oss:// 形式的多模态 URL（DashScope 临时存储）
+// 若有则调用时需在 Header 加 X-DashScope-OssResourceResolve: enable
+func hasOSSURLInMessages(messages []llm.Message) bool {
+	for _, m := range messages {
+		for _, p := range m.ContentParts {
+			url := ""
+			if p.Type == "image_url" {
+				url = p.ImageURL
+			} else if p.Type == "video_url" {
+				url = p.VideoURL
+			}
+			if strings.HasPrefix(url, "oss://") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ChatWithTools 带工具的聊天
 func (c *OpenAIClient) ChatWithTools(ctx context.Context, messages []llm.Message, tools []llm.Tool, options *llm.Options) (*llm.Response, error) {
 	// 转换消息格式（处理 tool 消息、多模态 content）
@@ -255,6 +274,9 @@ func (c *OpenAIClient) ChatWithTools(ctx context.Context, messages []llm.Message
 
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if hasOSSURLInMessages(messages) && strings.Contains(strings.ToLower(c.baseURL), "dashscope") {
+		req.Header.Set("X-DashScope-OssResourceResolve", "enable")
+	}
 
 	resp, err := c.client.Do(req)
 	if err != nil {
@@ -414,6 +436,9 @@ func (c *OpenAIClient) ChatWithToolsStream(ctx context.Context, messages []llm.M
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if hasOSSURLInMessages(messages) && strings.Contains(strings.ToLower(c.baseURL), "dashscope") {
+		req.Header.Set("X-DashScope-OssResourceResolve", "enable")
+	}
 
 	resp, err := c.client.Do(req)
 	if err != nil {
@@ -439,8 +464,22 @@ func (c *OpenAIClient) parseStreamResponse(body io.Reader, callbacks *llm.Stream
 	var contentBuilder strings.Builder
 	var reasoningBuilder strings.Builder // 思考过程累积
 	var role string
+	var emittedThinkingDone bool
+	var emittedToolCallStart = make(map[int]bool)
+	var toolCallChunkCount int
+	var chunkSeq int
 	// tool calls 按 index 累积
 	toolCallMap := map[int]*openAIStreamToolCall{}
+
+	emitThinkingDoneIfNeeded := func() {
+		if emittedThinkingDone || reasoningBuilder.Len() == 0 {
+			return
+		}
+		emittedThinkingDone = true
+		if callbacks != nil && callbacks.OnThinkingDone != nil {
+			callbacks.OnThinkingDone()
+		}
+	}
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -461,6 +500,11 @@ func (c *OpenAIClient) parseStreamResponse(body io.Reader, callbacks *llm.Stream
 			break
 		}
 
+		chunkSeq++
+		if chunkSeq <= 20 || chunkSeq%50 == 0 {
+			log.Printf("[OpenAI Stream] chunk #%d 原始内容: %s", chunkSeq, data)
+		}
+
 		var chunk openAIStreamChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue // 跳过解析失败的行
@@ -478,7 +522,6 @@ func (c *OpenAIClient) parseStreamResponse(body io.Reader, callbacks *llm.Stream
 		}
 
 		// 思考过程 token（reasoning_content，DeepSeek/Qwen/GLM 等）
-		// 实时推送给前端，实现思考过程的流式渲染
 		if delta.ReasoningContent != "" {
 			reasoningBuilder.WriteString(delta.ReasoningContent)
 			if callbacks != nil && callbacks.OnThinking != nil {
@@ -486,16 +529,24 @@ func (c *OpenAIClient) parseStreamResponse(body io.Reader, callbacks *llm.Stream
 			}
 		}
 
-		// 内容 token
+		// 内容 token：thinking→content 切换时先发 OnThinkingDone
 		if delta.Content != "" {
+			emitThinkingDoneIfNeeded()
 			contentBuilder.WriteString(delta.Content)
 			if callbacks != nil && callbacks.OnToken != nil {
 				callbacks.OnToken(delta.Content)
 			}
 		}
 
-		// tool_calls 增量累积
+		// tool_calls：thinking→tool_calls 切换时先发 OnThinkingDone，每个 tool 首个 delta 发 OnToolCallStart
+		if len(delta.ToolCalls) > 0 {
+			toolCallChunkCount++
+			if toolCallChunkCount <= 3 || toolCallChunkCount%20 == 0 {
+				log.Printf("[OpenAI Stream] 第 %d 个 tool_calls chunk（仍在接收 arguments，等待流结束）", toolCallChunkCount)
+			}
+		}
 		for _, tc := range delta.ToolCalls {
+			emitThinkingDoneIfNeeded()
 			existing, ok := toolCallMap[tc.Index]
 			if !ok {
 				existing = &openAIStreamToolCall{}
@@ -512,8 +563,26 @@ func (c *OpenAIClient) parseStreamResponse(body io.Reader, callbacks *llm.Stream
 			}
 			if tc.Function.Arguments != "" {
 				existing.FuncArgs += tc.Function.Arguments
+				if emittedToolCallStart[tc.Index] && existing.ID != "" && callbacks != nil && callbacks.OnToolCallArguments != nil {
+					callbacks.OnToolCallArguments(existing.ID, existing.FuncArgs)
+				}
+			}
+			if !emittedToolCallStart[tc.Index] {
+				emittedToolCallStart[tc.Index] = true
+				if callbacks != nil && callbacks.OnToolCallStart != nil {
+					callbacks.OnToolCallStart(llm.ToolCall{
+						ID:        existing.ID,
+						Name:      existing.FuncName,
+						Arguments: existing.FuncArgs,
+					})
+				}
 			}
 		}
+	}
+
+	// 诊断：流式接收完成时机（OnToolCallStart 至此的间隔 = 等待后续 tool_calls/arguments 流式传输）
+	if len(toolCallMap) > 0 {
+		log.Printf("[OpenAI Stream] 流式接收完成 tool_calls=%d（OnToolCallStart 已发出，此期间在接收后续 chunk）", len(toolCallMap))
 	}
 
 	if err := scanner.Err(); err != nil {
