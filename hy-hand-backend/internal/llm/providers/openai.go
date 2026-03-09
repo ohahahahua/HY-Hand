@@ -23,10 +23,12 @@ func init() {
 
 // OpenAIClient OpenAI 客户端
 type OpenAIClient struct {
-	apiKey  string
-	baseURL string
-	model   string
-	client  *http.Client
+	provider string
+	apiKey   string
+	baseURL  string
+	model    string
+	wireAPI  string
+	client   *http.Client
 }
 
 // NewOpenAIClient 创建 OpenAI 客户端
@@ -36,21 +38,32 @@ func NewOpenAIClient(config llm.ClientConfig) (llm.Client, error) {
 		baseURL = "https://api.openai.com/v1"
 	}
 
+	wireAPI := ""
+	if raw, ok := config.Options["wire_api"].(string); ok {
+		wireAPI = strings.ToLower(strings.TrimSpace(raw))
+	}
+
 	httpClient, err := llm.NewHTTPClient(config.ProxyURL, 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create HTTP client with proxy: %w", err)
 	}
 
 	return &OpenAIClient{
-		apiKey:  config.APIKey,
-		baseURL: baseURL,
-		model:   config.Model,
-		client:  httpClient,
+		provider: config.Provider,
+		apiKey:   config.APIKey,
+		baseURL:  baseURL,
+		model:    config.Model,
+		wireAPI:  wireAPI,
+		client:   httpClient,
 	}, nil
 }
 
 // Chat 发送聊天消息
 func (c *OpenAIClient) Chat(ctx context.Context, messages []llm.Message, options *llm.Options) (*llm.Response, error) {
+	if c.useResponsesAPI(options) {
+		return c.chatWithResponses(ctx, messages, nil, options)
+	}
+
 	// 构建请求
 	reqBody := map[string]interface{}{
 		"model":    c.getModel(options),
@@ -181,6 +194,10 @@ func hasOSSURLInMessages(messages []llm.Message) bool {
 
 // ChatWithTools 带工具的聊天
 func (c *OpenAIClient) ChatWithTools(ctx context.Context, messages []llm.Message, tools []llm.Tool, options *llm.Options) (*llm.Response, error) {
+	if c.useResponsesAPI(options) {
+		return c.chatWithResponses(ctx, messages, tools, options)
+	}
+
 	// 转换消息格式（处理 tool 消息、多模态 content）
 	apiMessages := make([]map[string]interface{}, 0, len(messages))
 	for i, msg := range messages {
@@ -347,6 +364,15 @@ func (c *OpenAIClient) SupportsTools() bool {
 // ChatWithToolsStream 流式带工具聊天（实现 StreamToolCapableClient 接口）
 // 每收到一个内容 token 立即调用 onToken；返回完整 Response（含 tool_calls）
 func (c *OpenAIClient) ChatWithToolsStream(ctx context.Context, messages []llm.Message, tools []llm.Tool, options *llm.Options, callbacks *llm.StreamCallbacks) (*llm.Response, error) {
+	if c.useResponsesAPI(options) {
+		resp, err := c.ChatWithTools(ctx, messages, tools, options)
+		if err != nil {
+			return nil, err
+		}
+		c.emitResponseCallbacks(resp, callbacks)
+		return resp, nil
+	}
+
 	// 转换消息格式（与 ChatWithTools 相同）
 	apiMessages := make([]map[string]interface{}, 0, len(messages))
 	for i, msg := range messages {
@@ -698,6 +724,9 @@ type ModelsResponse struct {
 
 // GetProvider 获取提供商名称
 func (c *OpenAIClient) GetProvider() string {
+	if c.provider != "" {
+		return c.provider
+	}
 	return "openai"
 }
 
@@ -706,6 +735,274 @@ func (c *OpenAIClient) getModel(options *llm.Options) string {
 		return options.Model
 	}
 	return c.model
+}
+
+func (c *OpenAIClient) useResponsesAPI(options *llm.Options) bool {
+	if c.wireAPI == "responses" {
+		return true
+	}
+
+	// 官方 OpenAI 的推理模型默认走 Responses API。
+	return c.GetProvider() == "openai" &&
+		llm.DetectThinking(c.GetProvider(), c.getModel(options)).Protocol == llm.ProtocolOpenAIReasoning
+}
+
+func (c *OpenAIClient) emitResponseCallbacks(resp *llm.Response, callbacks *llm.StreamCallbacks) {
+	if callbacks == nil || resp == nil {
+		return
+	}
+
+	if resp.ThinkingProcess != "" && callbacks.OnThinking != nil {
+		callbacks.OnThinking(resp.ThinkingProcess)
+	}
+	if resp.ThinkingProcess != "" && callbacks.OnThinkingDone != nil {
+		callbacks.OnThinkingDone()
+	}
+	for _, tc := range resp.ToolCalls {
+		if callbacks.OnToolCallStart != nil {
+			callbacks.OnToolCallStart(tc)
+		}
+		if callbacks.OnToolCallArguments != nil {
+			callbacks.OnToolCallArguments(tc.ID, tc.Arguments)
+		}
+	}
+	if resp.Message.Content != "" && callbacks.OnToken != nil {
+		callbacks.OnToken(resp.Message.Content)
+	}
+}
+
+func (c *OpenAIClient) chatWithResponses(ctx context.Context, messages []llm.Message, tools []llm.Tool, options *llm.Options) (*llm.Response, error) {
+	reqBody := map[string]interface{}{
+		"model": c.getModel(options),
+		"input": buildResponsesInput(messages),
+	}
+	if len(tools) > 0 {
+		reqBody["tools"] = buildResponsesTools(tools)
+	}
+	c.injectResponsesReasoningParams(reqBody, options)
+
+	jsonData, err := json.Marshal(reqBody)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", c.baseURL+"/responses", bytes.NewBuffer(jsonData))
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("OpenAI Responses API error: %s", string(body))
+	}
+
+	var apiResp responsesAPIResponse
+	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+		return nil, err
+	}
+	if apiResp.Error != nil && apiResp.Error.Message != "" {
+		return nil, fmt.Errorf("OpenAI Responses API error: %s", apiResp.Error.Message)
+	}
+
+	return convertResponsesAPIResponse(apiResp), nil
+}
+
+func buildResponsesInput(messages []llm.Message) []interface{} {
+	input := make([]interface{}, 0, len(messages))
+	for _, msg := range messages {
+		switch msg.Role {
+		case "system", "user", "assistant":
+			content := buildResponsesContent(msg)
+			if len(content) > 0 {
+				input = append(input, map[string]interface{}{
+					"role":    msg.Role,
+					"content": content,
+				})
+			}
+			if msg.Role == "assistant" {
+				for _, tc := range msg.ToolCalls {
+					input = append(input, map[string]interface{}{
+						"type":      "function_call",
+						"call_id":   tc.ID,
+						"name":      tc.Name,
+						"arguments": defaultJSON(tc.Arguments),
+					})
+				}
+			}
+		case "tool":
+			if msg.ToolCallID == "" {
+				continue
+			}
+			input = append(input, map[string]interface{}{
+				"type":    "function_call_output",
+				"call_id": msg.ToolCallID,
+				"output":  msg.Content,
+			})
+		}
+	}
+	return input
+}
+
+func buildResponsesContent(msg llm.Message) []map[string]interface{} {
+	content := make([]map[string]interface{}, 0, len(msg.ContentParts)+1)
+	if len(msg.ContentParts) > 0 {
+		for _, part := range msg.ContentParts {
+			switch part.Type {
+			case "text":
+				if part.Text != "" {
+					content = append(content, map[string]interface{}{
+						"type": "input_text",
+						"text": part.Text,
+					})
+				}
+			case "image_url":
+				if part.ImageURL != "" {
+					content = append(content, map[string]interface{}{
+						"type":      "input_image",
+						"image_url": part.ImageURL,
+					})
+				}
+			}
+		}
+	}
+	if len(content) == 0 && msg.Content != "" {
+		content = append(content, map[string]interface{}{
+			"type": "input_text",
+			"text": msg.Content,
+		})
+	}
+	return content
+}
+
+func buildResponsesTools(tools []llm.Tool) []map[string]interface{} {
+	apiTools := make([]map[string]interface{}, 0, len(tools))
+	for _, tool := range tools {
+		apiTools = append(apiTools, map[string]interface{}{
+			"type":        "function",
+			"name":        tool.Name,
+			"description": tool.Description,
+			"parameters":  tool.Parameters,
+		})
+	}
+	return apiTools
+}
+
+func (c *OpenAIClient) injectResponsesReasoningParams(reqBody map[string]interface{}, options *llm.Options) {
+	if options == nil || options.EnableThinking == nil {
+		return
+	}
+
+	effort := "none"
+	if *options.EnableThinking {
+		effort = "medium"
+	}
+	reqBody["reasoning"] = map[string]interface{}{
+		"effort": effort,
+	}
+}
+
+func defaultJSON(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return "{}"
+	}
+	return value
+}
+
+type responsesAPIResponse struct {
+	Model  string                   `json:"model"`
+	Output []responsesAPIOutputItem `json:"output"`
+	Usage  struct {
+		InputTokens  int `json:"input_tokens"`
+		OutputTokens int `json:"output_tokens"`
+		TotalTokens  int `json:"total_tokens"`
+	} `json:"usage"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type responsesAPIOutputItem struct {
+	Type      string                     `json:"type"`
+	Role      string                     `json:"role"`
+	Name      string                     `json:"name"`
+	CallID    string                     `json:"call_id"`
+	Arguments string                     `json:"arguments"`
+	Content   []responsesAPIContentBlock `json:"content"`
+	Summary   []responsesAPIContentBlock `json:"summary"`
+}
+
+type responsesAPIContentBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+func convertResponsesAPIResponse(apiResp responsesAPIResponse) *llm.Response {
+	resp := &llm.Response{
+		Message: llm.Message{
+			Role: "assistant",
+		},
+		TokenUsage: llm.TokenUsage{
+			PromptTokens:     apiResp.Usage.InputTokens,
+			CompletionTokens: apiResp.Usage.OutputTokens,
+			TotalTokens:      apiResp.Usage.TotalTokens,
+		},
+	}
+
+	var textBuilder strings.Builder
+	var thinkingBuilder strings.Builder
+
+	for _, item := range apiResp.Output {
+		switch item.Type {
+		case "message":
+			if item.Role != "" {
+				resp.Message.Role = item.Role
+			}
+			for _, block := range item.Content {
+				if block.Text != "" {
+					textBuilder.WriteString(block.Text)
+				}
+			}
+		case "function_call":
+			resp.ToolCalls = append(resp.ToolCalls, llm.ToolCall{
+				ID:        item.CallID,
+				Name:      item.Name,
+				Arguments: defaultJSON(item.Arguments),
+			})
+		case "reasoning":
+			for _, block := range item.Summary {
+				if block.Text != "" {
+					if thinkingBuilder.Len() > 0 {
+						thinkingBuilder.WriteString("\n")
+					}
+					thinkingBuilder.WriteString(block.Text)
+				}
+			}
+		}
+	}
+
+	resp.Message.Content = textBuilder.String()
+	resp.Message.ToolCalls = resp.ToolCalls
+	resp.ThinkingProcess = thinkingBuilder.String()
+	resp.Cost = calculateOpenAICost(apiResp.Model, struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+		TotalTokens      int `json:"total_tokens"`
+	}{
+		PromptTokens:     resp.TokenUsage.PromptTokens,
+		CompletionTokens: resp.TokenUsage.CompletionTokens,
+		TotalTokens:      resp.TokenUsage.TotalTokens,
+	})
+
+	return resp
 }
 
 // OpenAI API 响应结构
@@ -717,10 +1014,10 @@ type OpenAIResponse struct {
 	Choices []struct {
 		Index   int `json:"index"`
 		Message struct {
-			Role             string            `json:"role"`
-			Content          string            `json:"content"`
-			ReasoningContent string            `json:"reasoning_content,omitempty"` // DeepSeek 等模型的思考过程
-			ToolCalls        []OpenAIToolCall  `json:"tool_calls,omitempty"`
+			Role             string           `json:"role"`
+			Content          string           `json:"content"`
+			ReasoningContent string           `json:"reasoning_content,omitempty"` // DeepSeek 等模型的思考过程
+			ToolCalls        []OpenAIToolCall `json:"tool_calls,omitempty"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -807,9 +1104,9 @@ func calculateOpenAICost(model string, usage struct {
 }) float64 {
 	// 价格表（每 1K tokens）
 	prices := map[string]struct{ input, output float64 }{
-		"gpt-4":                {0.03, 0.06},
-		"gpt-4-turbo-preview":  {0.01, 0.03},
-		"gpt-3.5-turbo":        {0.0005, 0.0015},
+		"gpt-4":               {0.03, 0.06},
+		"gpt-4-turbo-preview": {0.01, 0.03},
+		"gpt-3.5-turbo":       {0.0005, 0.0015},
 	}
 
 	price, ok := prices[model]

@@ -53,7 +53,7 @@ export interface LLMConfig {
   api_key: string
   base_url?: string
   proxy_url?: string
-  config: Record<string, any>
+  parameters: Record<string, any>
   is_default: boolean
   enabled: boolean
   created_at: string
