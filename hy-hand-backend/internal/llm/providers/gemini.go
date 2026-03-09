@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/hy-hand/backend/internal/llm"
@@ -64,7 +65,19 @@ type GeminiContent struct {
 
 // GeminiPart 内容部分
 type GeminiPart struct {
-	Text string `json:"text"`
+	Text       string            `json:"text,omitempty"`
+	InlineData *GeminiInlineData `json:"inline_data,omitempty"`
+	FileData   *GeminiFileData   `json:"file_data,omitempty"`
+}
+
+type GeminiInlineData struct {
+	MimeType string `json:"mime_type"`
+	Data     string `json:"data"`
+}
+
+type GeminiFileData struct {
+	MimeType string `json:"mime_type,omitempty"`
+	FileURI  string `json:"file_uri"`
 }
 
 // GeminiResponse Gemini API 响应
@@ -97,10 +110,7 @@ func (c *GeminiClient) Chat(ctx context.Context, messages []llm.Message, options
 		} else if role == "assistant" {
 			role = "model"
 		}
-		contents = append(contents, GeminiContent{
-			Role:  role,
-			Parts: []GeminiPart{{Text: msg.Content}},
-		})
+		contents = append(contents, GeminiContent{Role: role, Parts: buildGeminiParts(msg)})
 	}
 
 	// 构建请求
@@ -112,7 +122,7 @@ func (c *GeminiClient) Chat(ctx context.Context, messages []llm.Message, options
 	if options.MaxTokens > 0 {
 		maxTokens = options.MaxTokens
 	}
-	
+
 	req := GeminiRequest{
 		Contents: contents,
 		GenerationConfig: map[string]interface{}{
@@ -206,7 +216,7 @@ type GeminiModelsResponse struct {
 // GetModels 获取可用模型列表（调用 API）
 func (c *GeminiClient) GetModels(ctx context.Context) ([]string, error) {
 	url := fmt.Sprintf("%s/models?key=%s", c.baseURL, c.apiKey)
-	
+
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, err
@@ -255,9 +265,9 @@ func (c *GeminiClient) GetProvider() string {
 func calculateGeminiCost(model string, inputTokens, outputTokens int) float64 {
 	// Gemini 1.5 Pro 价格: $3.5/1M input, $10.5/1M output
 	// Gemini 1.5 Flash 价格: $0.075/1M input, $0.30/1M output
-	
+
 	var inputPrice, outputPrice float64
-	
+
 	switch model {
 	case "gemini-1.5-pro", "gemini-1.5-pro-latest":
 		inputPrice = 3.5 / 1_000_000
@@ -270,10 +280,71 @@ func calculateGeminiCost(model string, inputTokens, outputTokens int) float64 {
 		inputPrice = 3.5 / 1_000_000
 		outputPrice = 10.5 / 1_000_000
 	}
-	
+
 	return float64(inputTokens)*inputPrice + float64(outputTokens)*outputPrice
 }
 
 func init() {
 	llm.RegisterProvider("gemini", NewGeminiClient)
+}
+
+func buildGeminiParts(msg llm.Message) []GeminiPart {
+	if len(msg.ContentParts) == 0 {
+		return []GeminiPart{{Text: msg.Content}}
+	}
+	parts := make([]GeminiPart, 0, len(msg.ContentParts)+1)
+	hasText := false
+	for _, p := range msg.ContentParts {
+		switch p.Type {
+		case "text":
+			if strings.TrimSpace(p.Text) == "" {
+				continue
+			}
+			hasText = true
+			parts = append(parts, GeminiPart{Text: p.Text})
+		case "image_url":
+			if p.ImageURL == nil || strings.TrimSpace(p.ImageURL.URL) == "" {
+				continue
+			}
+			mimeType, data, ok := parseDataURL(p.ImageURL.URL)
+			if ok {
+				parts = append(parts, GeminiPart{
+					InlineData: &GeminiInlineData{
+						MimeType: mimeType,
+						Data:     data,
+					},
+				})
+				continue
+			}
+			parts = append(parts, GeminiPart{
+				FileData: &GeminiFileData{
+					FileURI: p.ImageURL.URL,
+				},
+			})
+		}
+	}
+	if strings.TrimSpace(msg.Content) != "" && !hasText {
+		parts = append([]GeminiPart{{Text: msg.Content}}, parts...)
+	}
+	if len(parts) == 0 {
+		return []GeminiPart{{Text: msg.Content}}
+	}
+	return parts
+}
+
+func parseDataURL(raw string) (string, string, bool) {
+	if !strings.HasPrefix(raw, "data:") {
+		return "", "", false
+	}
+	commaIdx := strings.Index(raw, ",")
+	if commaIdx <= 5 {
+		return "", "", false
+	}
+	meta := raw[5:commaIdx]
+	data := raw[commaIdx+1:]
+	parts := strings.Split(meta, ";")
+	if len(parts) < 2 || parts[len(parts)-1] != "base64" || data == "" {
+		return "", "", false
+	}
+	return parts[0], data, true
 }

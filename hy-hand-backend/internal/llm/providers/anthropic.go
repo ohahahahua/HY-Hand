@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/hy-hand/backend/internal/llm"
@@ -52,17 +53,17 @@ func (c *AnthropicClient) getModel(options *llm.Options) string {
 
 // AnthropicRequest Anthropic API 请求
 type AnthropicRequest struct {
-	Model       string              `json:"model"`
-	Messages    []AnthropicMessage  `json:"messages"`
-	MaxTokens   int                 `json:"max_tokens"`
-	Temperature float64             `json:"temperature,omitempty"`
-	System      string              `json:"system,omitempty"`
+	Model       string             `json:"model"`
+	Messages    []AnthropicMessage `json:"messages"`
+	MaxTokens   int                `json:"max_tokens"`
+	Temperature float64            `json:"temperature,omitempty"`
+	System      string             `json:"system,omitempty"`
 }
 
 // AnthropicMessage 消息
 type AnthropicMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string      `json:"role"`
+	Content interface{} `json:"content"`
 }
 
 // AnthropicResponse Anthropic API 响应
@@ -74,9 +75,9 @@ type AnthropicResponse struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
-	Model        string `json:"model"`
-	StopReason   string `json:"stop_reason"`
-	Usage        struct {
+	Model      string `json:"model"`
+	StopReason string `json:"stop_reason"`
+	Usage      struct {
 		InputTokens  int `json:"input_tokens"`
 		OutputTokens int `json:"output_tokens"`
 	} `json:"usage"`
@@ -87,14 +88,14 @@ func (c *AnthropicClient) Chat(ctx context.Context, messages []llm.Message, opti
 	// 提取 system 消息
 	var systemMsg string
 	var anthropicMessages []AnthropicMessage
-	
+
 	for _, msg := range messages {
 		if msg.Role == "system" {
 			systemMsg = msg.Content
 		} else {
 			anthropicMessages = append(anthropicMessages, AnthropicMessage{
 				Role:    msg.Role,
-				Content: msg.Content,
+				Content: buildAnthropicContent(msg),
 			})
 		}
 	}
@@ -106,10 +107,10 @@ func (c *AnthropicClient) Chat(ctx context.Context, messages []llm.Message, opti
 	}
 
 	req := AnthropicRequest{
-		Model:       c.getModel(options),
-		Messages:    anthropicMessages,
-		MaxTokens:   maxTokens,
-		System:      systemMsg,
+		Model:     c.getModel(options),
+		Messages:  anthropicMessages,
+		MaxTokens: maxTokens,
+		System:    systemMsg,
 	}
 
 	if options.Temperature > 0 {
@@ -186,9 +187,9 @@ func calculateAnthropicCost(model string, inputTokens, outputTokens int) float64
 	// Claude 3.5 Sonnet 价格: $3/1M input, $15/1M output
 	// Claude 3 Opus 价格: $15/1M input, $75/1M output
 	// Claude 3 Haiku 价格: $0.25/1M input, $1.25/1M output
-	
+
 	var inputPrice, outputPrice float64
-	
+
 	switch model {
 	case "claude-3-5-sonnet-20241022", "claude-3-5-sonnet-latest":
 		inputPrice = 3.0 / 1_000_000
@@ -204,10 +205,63 @@ func calculateAnthropicCost(model string, inputTokens, outputTokens int) float64
 		inputPrice = 3.0 / 1_000_000
 		outputPrice = 15.0 / 1_000_000
 	}
-	
+
 	return float64(inputTokens)*inputPrice + float64(outputTokens)*outputPrice
 }
 
 func init() {
 	llm.RegisterProvider("anthropic", NewAnthropicClient)
+}
+
+func buildAnthropicContent(msg llm.Message) interface{} {
+	if len(msg.ContentParts) == 0 {
+		return msg.Content
+	}
+	blocks := make([]map[string]interface{}, 0, len(msg.ContentParts)+1)
+	hasText := false
+	for _, part := range msg.ContentParts {
+		switch part.Type {
+		case "text":
+			if strings.TrimSpace(part.Text) == "" {
+				continue
+			}
+			hasText = true
+			blocks = append(blocks, map[string]interface{}{
+				"type": "text",
+				"text": part.Text,
+			})
+		case "image_url":
+			if part.ImageURL == nil || strings.TrimSpace(part.ImageURL.URL) == "" {
+				continue
+			}
+			mimeType, data, ok := parseDataURL(part.ImageURL.URL)
+			if ok {
+				blocks = append(blocks, map[string]interface{}{
+					"type": "image",
+					"source": map[string]interface{}{
+						"type":       "base64",
+						"media_type": mimeType,
+						"data":       data,
+					},
+				})
+				continue
+			}
+			blocks = append(blocks, map[string]interface{}{
+				"type": "text",
+				"text": fmt.Sprintf("Image URL: %s", part.ImageURL.URL),
+			})
+		}
+	}
+	if strings.TrimSpace(msg.Content) != "" && !hasText {
+		blocks = append([]map[string]interface{}{
+			{
+				"type": "text",
+				"text": msg.Content,
+			},
+		}, blocks...)
+	}
+	if len(blocks) == 0 {
+		return msg.Content
+	}
+	return blocks
 }

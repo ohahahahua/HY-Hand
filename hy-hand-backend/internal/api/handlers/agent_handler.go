@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
+	sdka2a "github.com/a2aproject/a2a-go/a2a"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	sdka2a "github.com/a2aproject/a2a-go/a2a"
 	"github.com/hy-hand/backend/internal/a2a"
 	"github.com/hy-hand/backend/internal/agent"
 	"github.com/hy-hand/backend/internal/chat"
@@ -341,13 +341,15 @@ func (h *AgentHandler) GetAgentBootstrap(c *gin.Context) {
 
 // HistoryMessage 前端传递的对话历史消息
 type HistoryMessage struct {
-	Role    string `json:"role"` // "user" 或 "assistant"
-	Content string `json:"content"`
+	Role         string                   `json:"role"` // "user" 或 "assistant"
+	Content      string                   `json:"content"`
+	ContentParts []llm.MessageContentPart `json:"content_parts,omitempty"`
 }
 
 // TestChatRequest 测试对话请求
 type TestChatRequest struct {
-	Message        string                   `json:"message" binding:"required"`
+	Message        string                   `json:"message"`
+	MessageParts   []llm.MessageContentPart `json:"message_parts,omitempty"`
 	LLMConfigID    string                   `json:"llm_config_id" binding:"required"`
 	SessionID      string                   `json:"session_id"`
 	SystemPrompt   string                   `json:"system_prompt"`
@@ -367,6 +369,10 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 	var req TestChatRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Message) == "" && len(req.MessageParts) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "message or message_parts is required"})
 		return
 	}
 
@@ -393,10 +399,16 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 	for _, msg := range req.History {
 		if msg.Role == "user" || msg.Role == "assistant" {
 			history = append(history, llm.Message{
-				Role:    msg.Role,
-				Content: msg.Content,
+				Role:         msg.Role,
+				Content:      msg.Content,
+				ContentParts: msg.ContentParts,
 			})
 		}
+	}
+	userMessage := llm.Message{
+		Role:         "user",
+		Content:      req.Message,
+		ContentParts: req.MessageParts,
 	}
 
 	// 构建 CallAgentFn 闭包：捕获 SessionID，从 session metadata 获取回调 URL 注入 PushConfig
@@ -444,11 +456,11 @@ func (h *AgentHandler) TestChat(c *gin.Context) {
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")
 		c.Header("X-Accel-Buffering", "no")
-		chat.ExecuteChatSSE(c.Request.Context(), cfg, req.Message, c.Writer)
+		chat.ExecuteChatSSEWithMessage(c.Request.Context(), cfg, userMessage, c.Writer)
 		return
 	}
 
-	result, err := chat.ExecuteChat(c.Request.Context(), cfg, req.Message)
+	result, err := chat.ExecuteChatWithMessage(c.Request.Context(), cfg, userMessage)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

@@ -344,6 +344,15 @@
                     <div class="message-text">
                       <MarkdownRenderer :content="msg.content" />
                     </div>
+                    <div v-if="msg.images?.length" class="message-image-list">
+                      <img
+                        v-for="(img, imageIndex) in msg.images"
+                        :key="`${img.url}-${imageIndex}`"
+                        :src="img.url"
+                        :alt="img.name"
+                        class="message-image-item"
+                      />
+                    </div>
                   </template>
 
                   <!-- Assistant 消息：按 blocks 有序渲染（对标 Claude/DeepSeek） -->
@@ -427,18 +436,43 @@
         </div>
 
         <div class="chat-input">
+          <input
+            ref="imageInputRef"
+            type="file"
+            accept="image/*"
+            multiple
+            style="display: none"
+            @change="handleImageInputChange"
+          />
+          <div v-if="pendingImages.length > 0" class="pending-image-list">
+            <div
+              v-for="(img, index) in pendingImages"
+              :key="`${img.url}-${index}`"
+              class="pending-image-item"
+            >
+              <img :src="img.url" :alt="img.name" class="pending-image-preview" />
+              <el-button text class="pending-image-remove" @click="removePendingImage(index)">
+                <el-icon><Close /></el-icon>
+              </el-button>
+            </div>
+          </div>
           <el-input
             v-model="inputMessage"
-            placeholder="输入消息进行测试..."
+            placeholder="输入消息或上传图片进行测试..."
             @keyup.enter="sendMessage"
             :disabled="chatLoading"
           >
+            <template #prepend>
+              <el-button text @click="triggerImageInput" :disabled="chatLoading">
+                <el-icon><Picture /></el-icon>
+              </el-button>
+            </template>
             <template #append>
               <el-button
                 type="primary"
                 @click="sendMessage"
                 :loading="chatLoading"
-                :disabled="!inputMessage.trim()"
+                :disabled="!canSendMessage"
               >
                 <el-icon><Promotion /></el-icon>
               </el-button>
@@ -764,7 +798,7 @@
 import { ref, reactive, computed, onMounted, onUnmounted, onActivated, onDeactivated, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { agentApi } from '@/api/agent'
+import { agentApi, type ChatMessagePart } from '@/api/agent'
 import { llmApi } from '@/api/llm'
 import { monitoringApi } from '@/api/monitoring'
 import { http } from '@/api/request'
@@ -829,6 +863,7 @@ interface ChatMessage {
   content: string
   blocks?: MessageBlock[]     // assistant 消息的有序渲染块
   streaming?: boolean         // 是否正在流式接收
+  images?: Array<{ name: string; url: string }>
   time?: string
 }
 
@@ -1025,6 +1060,13 @@ const inputMessage = ref('')
 const chatLoading = ref(false)
 const chatScrollRef = ref()
 const chatSessionId = ref('')
+const imageInputRef = ref<HTMLInputElement | null>(null)
+const pendingImages = ref<Array<{ name: string; url: string }>>([])
+const MAX_IMAGE_SIZE = 5 * 1024 * 1024
+const MAX_IMAGE_COUNT = 5
+const canSendMessage = computed(() => {
+  return inputMessage.value.trim().length > 0 || pendingImages.value.length > 0
+})
 
 // 通过后端 API 创建会话，获取 SessionID
 const ensureSession = async () => {
@@ -1046,6 +1088,7 @@ const saveMessages = () => {
   const cleanMessages = messages.value.map(msg => ({
     role: msg.role,
     content: msg.content,
+    images: msg.images,
     blocks: msg.blocks?.map(b => {
       if (b.type === 'thinking') return { ...b, streaming: false }
       if (b.type === 'content') return { ...b, streaming: false }
@@ -1071,6 +1114,7 @@ const restoreSession = async (sessionId: string) => {
     messages.value = savedMessages.map((msg: any) => ({
       role: msg.role,
       content: msg.content,
+      images: msg.images || [],
       blocks: msg.blocks?.map((b: any) => ({
         ...b,
         streaming: false,
@@ -1580,10 +1624,79 @@ const saveCapability = () => {
 // 当前流式请求的 AbortController
 let currentStreamController: AbortController | null = null
 
+const readFileAsDataUrl = (file: File) =>
+  new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result as string)
+    reader.onerror = () => reject(new Error('读取图片失败'))
+    reader.readAsDataURL(file)
+  })
+
+const triggerImageInput = () => {
+  imageInputRef.value?.click()
+}
+
+const removePendingImage = (index: number) => {
+  pendingImages.value.splice(index, 1)
+}
+
+const handleImageInputChange = async (event: Event) => {
+  const inputEl = event.target as HTMLInputElement
+  const files = Array.from(inputEl.files || [])
+  if (files.length === 0) return
+  const availableSlots = MAX_IMAGE_COUNT - pendingImages.value.length
+  if (availableSlots <= 0) {
+    ElMessage.warning(`最多上传 ${MAX_IMAGE_COUNT} 张图片`)
+    inputEl.value = ''
+    return
+  }
+  const targetFiles = files.slice(0, availableSlots)
+  for (const file of targetFiles) {
+    if (!file.type.startsWith('image/')) {
+      ElMessage.warning(`文件 ${file.name} 不是图片格式`)
+      continue
+    }
+    if (file.size > MAX_IMAGE_SIZE) {
+      ElMessage.warning(`图片 ${file.name} 超过 5MB 限制`)
+      continue
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file)
+      pendingImages.value.push({
+        name: file.name,
+        url: dataUrl,
+      })
+    } catch {
+      ElMessage.error(`读取图片 ${file.name} 失败`)
+    }
+  }
+  inputEl.value = ''
+}
+
+const buildMessageParts = (content: string, images: Array<{ name: string; url: string }>): ChatMessagePart[] => {
+  const parts: ChatMessagePart[] = []
+  if (content.trim()) {
+    parts.push({ type: 'text', text: content })
+  }
+  for (const image of images) {
+    parts.push({
+      type: 'image_url',
+      image_url: { url: image.url },
+    })
+  }
+  return parts
+}
+
+const buildHistoryMessageParts = (msg: ChatMessage): ChatMessagePart[] | undefined => {
+  const parts = buildMessageParts(msg.content, msg.images || [])
+  return parts.length > 0 ? parts : undefined
+}
+
 // 发送消息（测试对话 — SSE 流式）
 const sendMessage = async () => {
   const content = inputMessage.value.trim()
-  if (!content || chatLoading.value) return
+  const currentImages = [...pendingImages.value]
+  if ((!content && currentImages.length === 0) || chatLoading.value) return
 
   if (!config.llm_config_id) {
     ElMessage.warning('请先选择 LLM 配置')
@@ -1597,9 +1710,11 @@ const sendMessage = async () => {
   messages.value.push({
     role: 'user',
     content,
+    images: currentImages,
     time: new Date().toLocaleTimeString()
   })
   inputMessage.value = ''
+  pendingImages.value = []
 
   await nextTick()
   scrollToBottom()
@@ -1616,13 +1731,23 @@ const sendMessage = async () => {
   chatLoading.value = true
 
   // 构建多轮对话历史：取 messages 中除了最新的 user 和 assistant（还在 streaming 的）之外的所有已完成消息
-  const history: Array<{ role: string; content: string }> = []
+  const history: Array<{ role: string; content: string; content_parts?: ChatMessagePart[] }> = []
   for (const msg of messages.value) {
     // 跳过正在流式输出的 assistant 消息（最后一条）
     if (msg.streaming) continue
     // 只保留有内容的 user/assistant 消息
-    if ((msg.role === 'user' || msg.role === 'assistant') && msg.content) {
-      history.push({ role: msg.role, content: msg.content })
+    if (msg.role === 'user' || msg.role === 'assistant') {
+      const historyMsg = { role: msg.role, content: msg.content } as {
+        role: string
+        content: string
+        content_parts?: ChatMessagePart[]
+      }
+      if (msg.role === 'user') {
+        historyMsg.content_parts = buildHistoryMessageParts(msg)
+      }
+      if (historyMsg.content || historyMsg.content_parts?.length) {
+        history.push(historyMsg)
+      }
     }
   }
   // 最后一条 user 消息（刚加入的）不放 history，因为它是当前 message
@@ -1633,6 +1758,7 @@ const sendMessage = async () => {
   // 构造测试参数，包含深度思考开关
   const testPayload: Parameters<typeof agentApi.testStream>[1] = {
     message: content,
+    message_parts: buildMessageParts(content, currentImages),
     llm_config_id: config.llm_config_id,
     session_id: chatSessionId.value,
     system_prompt: config.system_prompt,
@@ -1819,6 +1945,7 @@ const sendMessage = async () => {
 const clearMessages = () => {
   stopThinkingTimer()
   messages.value = []
+  pendingImages.value = []
   chatSessionId.value = '' // 重置，下次发消息时会创建新会话
 }
 
@@ -2170,6 +2297,22 @@ onUnmounted(() => {
   padding: 0;
 }
 
+.message-image-list {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.message-image-item {
+  width: 120px;
+  height: 120px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid #e4e7ed;
+}
+
 .message-time {
   font-size: 12px;
   color: #909399;
@@ -2465,6 +2608,45 @@ onUnmounted(() => {
   padding: 16px;
   background: #fff;
   border-top: 1px solid #e4e7ed;
+}
+
+.pending-image-list {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.pending-image-item {
+  position: relative;
+  width: 64px;
+  height: 64px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid #dcdfe6;
+}
+
+.pending-image-preview {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.pending-image-remove {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
+  border-radius: 0;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  padding: 0;
+}
+
+.pending-image-remove:hover {
+  background: rgba(0, 0, 0, 0.65);
 }
 
 .chat-input :deep(.el-input-group__append) {

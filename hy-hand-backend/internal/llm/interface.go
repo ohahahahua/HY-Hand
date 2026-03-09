@@ -7,11 +7,22 @@ import (
 
 // Message LLM 消息
 type Message struct {
-	Role       string     `json:"role"`                  // "system", "user", "assistant", "tool"
-	Content    string     `json:"content"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`  // assistant 消息中的工具调用
-	ToolCallID string     `json:"tool_call_id,omitempty"` // tool 消息中的工具调用 ID
-	Name       string     `json:"name,omitempty"`         // tool 消息中的工具名称
+	Role         string               `json:"role"` // "system", "user", "assistant", "tool"
+	Content      string               `json:"content"`
+	ContentParts []MessageContentPart `json:"content_parts,omitempty"`
+	ToolCalls    []ToolCall           `json:"tool_calls,omitempty"`   // assistant 消息中的工具调用
+	ToolCallID   string               `json:"tool_call_id,omitempty"` // tool 消息中的工具调用 ID
+	Name         string               `json:"name,omitempty"`         // tool 消息中的工具名称
+}
+
+type MessageContentPart struct {
+	Type     string           `json:"type"`
+	Text     string           `json:"text,omitempty"`
+	ImageURL *MessageImageURL `json:"image_url,omitempty"`
+}
+
+type MessageImageURL struct {
+	URL string `json:"url"`
 }
 
 // Tool 工具定义
@@ -36,8 +47,8 @@ func (tc *ToolCall) ParseArguments(v interface{}) error {
 // Response LLM 响应
 type Response struct {
 	Message         Message
-	ToolCalls       []ToolCall  // 工具调用（如果有）
-	ThinkingProcess string      // 思考过程（如果支持）
+	ToolCalls       []ToolCall // 工具调用（如果有）
+	ThinkingProcess string     // 思考过程（如果支持）
 	TokenUsage      TokenUsage
 	Cost            float64
 }
@@ -53,13 +64,13 @@ type TokenUsage struct {
 type Client interface {
 	// Chat 发送聊天消息
 	Chat(ctx context.Context, messages []Message, options *Options) (*Response, error)
-	
+
 	// StreamChat 流式聊天（可选实现）
 	StreamChat(ctx context.Context, messages []Message, options *Options) (<-chan *Response, error)
-	
+
 	// GetModels 获取可用模型列表
 	GetModels(ctx context.Context) ([]string, error)
-	
+
 	// GetProvider 获取提供商名称
 	GetProvider() string
 }
@@ -67,10 +78,10 @@ type Client interface {
 // ToolCapableClient 支持工具调用的 LLM 客户端接口
 type ToolCapableClient interface {
 	Client
-	
+
 	// ChatWithTools 带工具的聊天
 	ChatWithTools(ctx context.Context, messages []Message, tools []Tool, options *Options) (*Response, error)
-	
+
 	// SupportsTools 是否支持工具调用
 	SupportsTools() bool
 }
@@ -114,7 +125,7 @@ type Options struct {
 type ClientFactory interface {
 	// CreateClient 创建客户端实例
 	CreateClient(config ClientConfig) (Client, error)
-	
+
 	// SupportedProviders 获取支持的提供商列表
 	SupportedProviders() []string
 }

@@ -101,8 +101,18 @@ type LLMConfigInfo struct {
 // ExecuteChat 核心对话执行函数（统一入口）
 // 测试模式和线上 Agent 共用此函数
 func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*ChatResult, error) {
+	return ExecuteChatWithMessage(ctx, cfg, llm.Message{
+		Role:    "user",
+		Content: userMessage,
+	})
+}
+
+func ExecuteChatWithMessage(ctx context.Context, cfg *ChatConfig, userMessage llm.Message) (*ChatResult, error) {
 	if cfg.LLMClient == nil {
 		return nil, fmt.Errorf("LLM client is not configured")
+	}
+	if userMessage.Role == "" {
+		userMessage.Role = "user"
 	}
 
 	maxIterations := cfg.MaxIterations
@@ -127,7 +137,7 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 	}
 
 	if monSvc != nil {
-		task, err := monSvc.StartTask(userMessage, cfg.SessionID)
+		task, err := monSvc.StartTask(extractMessageText(userMessage), cfg.SessionID)
 		if err != nil {
 			if log != nil {
 				log.Error("[Monitoring] StartTask failed: %v", err)
@@ -320,8 +330,9 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 	for _, h := range cfg.History {
 		if h.Role == "user" || h.Role == "assistant" {
 			validHistory = append(validHistory, llm.Message{
-				Role:    h.Role,
-				Content: h.Content,
+				Role:         h.Role,
+				Content:      h.Content,
+				ContentParts: h.ContentParts,
 			})
 		}
 	}
@@ -341,10 +352,7 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 	}
 
 	messages = append(messages, validHistory...)
-	messages = append(messages, llm.Message{
-		Role:    "user",
-		Content: userMessage,
-	})
+	messages = append(messages, userMessage)
 	if log != nil {
 		truncated := originalLen - len(validHistory)
 		if truncated > 0 {
@@ -352,7 +360,11 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 		}
 		log.Info("LLM messages count: %d (history: %d)", len(messages), len(validHistory))
 		for i, msg := range messages {
-			log.Info("LLM message[%d] role=%s content:\n%s", i, msg.Role, msg.Content)
+			if len(msg.ContentParts) > 0 {
+				log.Info("LLM message[%d] role=%s content:\n%s (content_parts=%d)", i, msg.Role, msg.Content, len(msg.ContentParts))
+			} else {
+				log.Info("LLM message[%d] role=%s content:\n%s", i, msg.Role, msg.Content)
+			}
 		}
 	}
 
@@ -1023,6 +1035,13 @@ func (fw *FlusherWriter) Flush()                      { fw.FlushFn() }
 // ExecuteChatSSE 以 SSE 流式方式执行对话
 // 自动设置 OnStep 回调，实时推送 steps，最后推送 final + done
 func ExecuteChatSSE(ctx context.Context, cfg *ChatConfig, userMessage string, w SSEWriter) {
+	ExecuteChatSSEWithMessage(ctx, cfg, llm.Message{
+		Role:    "user",
+		Content: userMessage,
+	}, w)
+}
+
+func ExecuteChatSSEWithMessage(ctx context.Context, cfg *ChatConfig, userMessage llm.Message, w SSEWriter) {
 	writeEvent := func(event string, data interface{}) {
 		payload, _ := json.Marshal(data)
 		fmt.Fprintf(w, "event: %s\n", event)
@@ -1034,7 +1053,7 @@ func ExecuteChatSSE(ctx context.Context, cfg *ChatConfig, userMessage string, w 
 		writeEvent(step.Type, step)
 	}
 
-	result, err := ExecuteChat(ctx, cfg, userMessage)
+	result, err := ExecuteChatWithMessage(ctx, cfg, userMessage)
 	if err != nil {
 		writeEvent("error", map[string]string{"error": err.Error()})
 		return
@@ -1042,6 +1061,25 @@ func ExecuteChatSSE(ctx context.Context, cfg *ChatConfig, userMessage string, w 
 
 	writeEvent("final", map[string]string{"message": result.Response})
 	writeEvent("done", map[string]interface{}{})
+}
+
+func extractMessageText(msg llm.Message) string {
+	text := strings.TrimSpace(msg.Content)
+	if text != "" {
+		return text
+	}
+	for _, part := range msg.ContentParts {
+		if part.Type == "text" {
+			partText := strings.TrimSpace(part.Text)
+			if partText != "" {
+				return partText
+			}
+		}
+	}
+	if len(msg.ContentParts) > 0 {
+		return "[multimodal message]"
+	}
+	return "[empty message]"
 }
 
 // ========== 工具函数 ==========

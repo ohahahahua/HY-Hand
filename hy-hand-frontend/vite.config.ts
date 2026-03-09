@@ -25,11 +25,11 @@ export default defineConfig({
     }
   },
   server: {
-    port: 3000,
+    port: 3001,
     allowedHosts: ['localhost', '127.0.0.1', 'www.huanovai.com', 'huanovai.com'],
     proxy: {
       '/api': {
-        target: 'http://localhost:8080',
+        target: 'http://localhost:8083',
         changeOrigin: true,
       }
     }

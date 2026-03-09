@@ -50,10 +50,15 @@ func NewOpenAIClient(config llm.ClientConfig) (llm.Client, error) {
 
 // Chat 发送聊天消息
 func (c *OpenAIClient) Chat(ctx context.Context, messages []llm.Message, options *llm.Options) (*llm.Response, error) {
+	apiMessages := make([]map[string]interface{}, 0, len(messages))
+	for _, msg := range messages {
+		apiMessages = append(apiMessages, buildOpenAIMessage(msg))
+	}
+
 	// 构建请求
 	reqBody := map[string]interface{}{
 		"model":    c.getModel(options),
-		"messages": messages,
+		"messages": apiMessages,
 	}
 
 	if options != nil {
@@ -132,10 +137,7 @@ func (c *OpenAIClient) ChatWithTools(ctx context.Context, messages []llm.Message
 	// 转换消息格式（处理 tool 消息）
 	apiMessages := make([]map[string]interface{}, 0, len(messages))
 	for _, msg := range messages {
-		apiMsg := map[string]interface{}{
-			"role":    msg.Role,
-			"content": msg.Content,
-		}
+		apiMsg := buildOpenAIMessage(msg)
 		// 如果是 tool 消息，需要添加 tool_call_id
 		if msg.Role == "tool" {
 			apiMsg["tool_call_id"] = msg.ToolCallID
@@ -271,10 +273,7 @@ func (c *OpenAIClient) ChatWithToolsStream(ctx context.Context, messages []llm.M
 	// 转换消息格式（与 ChatWithTools 相同）
 	apiMessages := make([]map[string]interface{}, 0, len(messages))
 	for _, msg := range messages {
-		apiMsg := map[string]interface{}{
-			"role":    msg.Role,
-			"content": msg.Content,
-		}
+		apiMsg := buildOpenAIMessage(msg)
 		if msg.Role == "tool" {
 			apiMsg["tool_call_id"] = msg.ToolCallID
 			apiMsg["name"] = msg.Name
@@ -577,10 +576,10 @@ type OpenAIResponse struct {
 	Choices []struct {
 		Index   int `json:"index"`
 		Message struct {
-			Role             string            `json:"role"`
-			Content          string            `json:"content"`
-			ReasoningContent string            `json:"reasoning_content,omitempty"` // DeepSeek 等模型的思考过程
-			ToolCalls        []OpenAIToolCall  `json:"tool_calls,omitempty"`
+			Role             string           `json:"role"`
+			Content          string           `json:"content"`
+			ReasoningContent string           `json:"reasoning_content,omitempty"` // DeepSeek 等模型的思考过程
+			ToolCalls        []OpenAIToolCall `json:"tool_calls,omitempty"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -612,6 +611,55 @@ type OpenAIFunction struct {
 	Name        string                 `json:"name"`
 	Description string                 `json:"description"`
 	Parameters  map[string]interface{} `json:"parameters"`
+}
+
+func buildOpenAIMessage(msg llm.Message) map[string]interface{} {
+	apiMsg := map[string]interface{}{
+		"role": msg.Role,
+	}
+	if len(msg.ContentParts) > 0 {
+		apiMsg["content"] = buildOpenAIContentParts(msg.Content, msg.ContentParts)
+	} else {
+		apiMsg["content"] = msg.Content
+	}
+	return apiMsg
+}
+
+func buildOpenAIContentParts(content string, parts []llm.MessageContentPart) []map[string]interface{} {
+	apiParts := make([]map[string]interface{}, 0, len(parts)+1)
+	hasText := false
+	for _, part := range parts {
+		switch part.Type {
+		case "text":
+			if strings.TrimSpace(part.Text) == "" {
+				continue
+			}
+			hasText = true
+			apiParts = append(apiParts, map[string]interface{}{
+				"type": "text",
+				"text": part.Text,
+			})
+		case "image_url":
+			if part.ImageURL == nil || strings.TrimSpace(part.ImageURL.URL) == "" {
+				continue
+			}
+			apiParts = append(apiParts, map[string]interface{}{
+				"type": "image_url",
+				"image_url": map[string]interface{}{
+					"url": part.ImageURL.URL,
+				},
+			})
+		}
+	}
+	if strings.TrimSpace(content) != "" && !hasText {
+		apiParts = append([]map[string]interface{}{
+			{
+				"type": "text",
+				"text": content,
+			},
+		}, apiParts...)
+	}
+	return apiParts
 }
 
 // injectThinkingParams 根据模型思考能力自动注入思考模式参数
@@ -667,9 +715,9 @@ func calculateOpenAICost(model string, usage struct {
 }) float64 {
 	// 价格表（每 1K tokens）
 	prices := map[string]struct{ input, output float64 }{
-		"gpt-4":                {0.03, 0.06},
-		"gpt-4-turbo-preview":  {0.01, 0.03},
-		"gpt-3.5-turbo":        {0.0005, 0.0015},
+		"gpt-4":               {0.03, 0.06},
+		"gpt-4-turbo-preview": {0.01, 0.03},
+		"gpt-3.5-turbo":       {0.0005, 0.0015},
 	}
 
 	price, ok := prices[model]

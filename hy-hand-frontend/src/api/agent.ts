@@ -1,6 +1,25 @@
 import { http } from './request'
 import type { Agent } from '@/types'
 
+export interface ChatMessagePart {
+  type: 'text' | 'image_url'
+  text?: string
+  image_url?: {
+    url: string
+  }
+}
+
+export interface AgentTestChatPayload {
+  message: string
+  message_parts?: ChatMessagePart[]
+  llm_config_id: string
+  session_id?: string
+  system_prompt?: string
+  history?: Array<{ role: string; content: string; content_parts?: ChatMessagePart[] }>
+  callable_agents?: Array<{ id: string; name: string; description: string }>
+  enable_thinking?: boolean
+}
+
 // Agent API
 export const agentApi = {
   // 获取 Agent 列表
@@ -44,30 +63,14 @@ export const agentApi = {
   },
 
   // 测试对话（非流式，保留兼容）
-  test(id: string, data: { 
-    message: string; 
-    llm_config_id: string; 
-    session_id?: string;
-    system_prompt?: string;
-    history?: Array<{ role: string; content: string }>;
-    callable_agents?: Array<{ id: string; name: string; description: string }>;
-    enable_thinking?: boolean;
-  }) {
+  test(id: string, data: AgentTestChatPayload) {
     return http.post(`/agents/${id}/test`, { ...data, stream: false })
   },
 
   // 测试对话（SSE 流式）
   testStream(
     id: string,
-    data: {
-      message: string
-      llm_config_id: string
-      session_id?: string
-      system_prompt?: string
-      history?: Array<{ role: string; content: string }>
-      callable_agents?: Array<{ id: string; name: string; description: string }>
-      enable_thinking?: boolean  // 是否开启深度思考（仅模型支持时有效）
-    },
+    data: AgentTestChatPayload,
     onEvent: (event: { type: string; data: any }) => void,
     onError?: (error: Error) => void,
     onDone?: () => void
