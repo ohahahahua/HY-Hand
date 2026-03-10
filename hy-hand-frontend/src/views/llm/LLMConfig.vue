@@ -440,7 +440,7 @@ const form = reactive({
   proxy_url: '',
   is_default: false,
   enabled: true,  // 默认启用
-  config: {}
+  parameters: {}
 })
 
 const configJson = ref('{}')
@@ -580,7 +580,7 @@ const handleEdit = (config: LLMConfig) => {
   parseProxyURL(form.proxy_url)
   form.is_default = config.is_default
   form.enabled = config.enabled !== false  // 兼容旧数据
-  configJson.value = JSON.stringify(config.config || {}, null, 2)
+  configJson.value = JSON.stringify(config.parameters || {}, null, 2)
   dialogVisible.value = true
 }
 
@@ -592,7 +592,7 @@ const handleSubmit = async () => {
     if (!valid) return
 
     try {
-      form.config = JSON.parse(configJson.value || '{}')
+      form.parameters = JSON.parse(configJson.value || '{}')
     } catch (error) {
       ElMessage.error('配置 JSON 格式错误')
       return
@@ -873,7 +873,7 @@ const resetForm = () => {
   proxyTestResults.value = {}
   form.is_default = false
   form.enabled = true
-  form.config = {}
+  form.parameters = {}
   configJson.value = '{}'
   fetchedModels.value = []
   apiKeyStatus.value = 'idle'
