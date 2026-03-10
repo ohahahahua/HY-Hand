@@ -3,6 +3,12 @@ import type { RouteRecordRaw } from 'vue-router'
 
 const routes: RouteRecordRaw[] = [
   {
+    path: '/login',
+    name: 'Login',
+    component: () => import('@/views/auth/Login.vue'),
+    meta: { title: '登录', public: true }
+  },
+  {
     path: '/',
     component: () => import('@/layouts/MainLayout.vue'),
     redirect: '/dashboard',
@@ -68,6 +74,12 @@ const routes: RouteRecordRaw[] = [
         meta: { title: 'Deep Research', icon: 'Search' }
       },
       {
+        path: 'users',
+        name: 'UserManagement',
+        component: () => import('@/views/users/UserManagement.vue'),
+        meta: { title: '用户管理', icon: 'UserFilled', adminOnly: true }
+      },
+      {
         path: 'docs',
         name: 'DocCenter',
         component: () => import('@/views/docs/DocCenter.vue'),
@@ -80,6 +92,37 @@ const routes: RouteRecordRaw[] = [
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes
+})
+
+// 路由守卫：未登录重定向到登录页
+router.beforeEach((to: any, _from: any, next: any) => {
+  if (to.meta.public) {
+    next()
+    return
+  }
+
+  const token = localStorage.getItem('hy_access_token')
+  if (!token) {
+    next({ path: '/login', query: { redirect: to.fullPath } })
+    return
+  }
+
+  // admin-only 路由检查
+  if (to.meta.adminOnly) {
+    try {
+      const raw = localStorage.getItem('hy_user')
+      const user = raw ? JSON.parse(raw) : null
+      if (user?.role !== 'admin') {
+        next('/dashboard')
+        return
+      }
+    } catch {
+      next('/dashboard')
+      return
+    }
+  }
+
+  next()
 })
 
 export default router

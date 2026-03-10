@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -406,6 +407,9 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 	}
 
 	messages = append(messages, validHistory...)
+	for i := 1; i < len(messages); i++ {
+		injectRefID(&messages[i], i)
+	}
 
 	// 当前用户消息：有附件时使用 ContentParts（vision），否则用 Content
 	userMsg := llm.Message{Role: "user", Content: userMessage}
@@ -431,6 +435,7 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 		}
 	}
 	messages = append(messages, userMsg)
+	injectRefID(&messages[len(messages)-1], len(messages)-1)
 	if log != nil {
 		truncated := originalLen - len(validHistory)
 		if truncated > 0 {
@@ -454,6 +459,7 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 		if toolFailureCount >= maxToolFailures {
 			giveUpMsg := "【系统】工具调用已连续失败 3 次，已自动放弃。请根据已有对话内容直接回答用户，不要再尝试调用工具。"
 			messages = append(messages, llm.Message{Role: "user", Content: giveUpMsg})
+			injectRefID(&messages[len(messages)-1], len(messages)-1)
 			emitStep(Step{Type: "understanding", Content: giveUpMsg, Timestamp: time.Now()})
 			chatClient, _ := cfg.LLMClient.(llm.Client)
 			if chatClient != nil {
@@ -620,6 +626,7 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 				Content:   response.Message.Content,
 				ToolCalls: response.ToolCalls,
 			})
+			injectRefID(&messages[len(messages)-1], len(messages)-1)
 
 			// create_plan 特例：若唯一的工具调用是 create_plan，进入 plan-execute 模式
 			if len(response.ToolCalls) == 1 && response.ToolCalls[0].Name == "create_plan" {
@@ -635,6 +642,7 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 						}
 						emitStep(Step{Type: "tool_error", ToolName: "create_plan", Error: planErr.Error(), Timestamp: time.Now()})
 						messages = append(messages, llm.Message{Role: "tool", ToolCallID: response.ToolCalls[0].ID, Name: "create_plan", Content: planErr.Error()})
+						injectRefID(&messages[len(messages)-1], len(messages)-1)
 						continue
 					}
 					if planResult != nil {
@@ -799,6 +807,7 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 					ToolCallID: tc.ID,
 					Content:    toolResult,
 				})
+				injectRefID(&messages[len(messages)-1], len(messages)-1)
 			}
 
 			// 若有 fetch_media 成功拉取的媒体，注入合成 user 消息，让模型下一轮「看到」图片/视频进行分析
@@ -811,6 +820,7 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 					Content:     "",
 					ContentParts: parts,
 				})
+				injectRefID(&messages[len(messages)-1], len(messages)-1)
 				img, vid := countMediaParts(fetchedMediaParts)
 				if log != nil {
 					log.Info("[fetch_media] 注入合成 user 消息: 图片=%d 视频=%d parts=%d", img, vid, len(parts))
@@ -891,6 +901,8 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 					Role:    "user",
 					Content: fmt.Sprintf("调用 Agent 失败: %s\n请尝试自己回答用户的问题，不要再调用 Agent。", errMsg),
 				})
+				injectRefID(&messages[len(messages)-2], len(messages)-2)
+				injectRefID(&messages[len(messages)-1], len(messages)-1)
 				continue
 			}
 
@@ -922,6 +934,8 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 					Role:    "user",
 					Content: fmt.Sprintf("调用 Agent 失败: %v\n请尝试自己回答用户的问题，不要再调用 Agent。", agentErr),
 				})
+				injectRefID(&messages[len(messages)-2], len(messages)-2)
+				injectRefID(&messages[len(messages)-1], len(messages)-1)
 				continue
 			}
 
@@ -931,6 +945,8 @@ func ExecuteChat(ctx context.Context, cfg *ChatConfig, userMessage string) (*Cha
 				Role:    "user",
 				Content: fmt.Sprintf("Agent '%s' 返回了结果: %s\n\n请根据这个结果，为用户提供最终回复。", agentCall.AgentID, agentResult),
 			})
+			injectRefID(&messages[len(messages)-2], len(messages)-2)
+			injectRefID(&messages[len(messages)-1], len(messages)-1)
 			continue
 		}
 
@@ -1735,12 +1751,14 @@ planLoop:
 				for _, tc := range last.ToolCalls {
 					if tc.Name == "create_plan" {
 						stepMsgs = append(stepMsgs, llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Name, Content: "计划已接收，开始按步骤执行。"})
+						injectRefID(&stepMsgs[len(stepMsgs)-1], len(stepMsgs)-1)
 						break
 					}
 				}
 			}
 		}
 		stepMsgs = append(stepMsgs, llm.Message{Role: "user", Content: stepPrompt})
+		injectRefID(&stepMsgs[len(stepMsgs)-1], len(stepMsgs)-1)
 
 		// 内层循环：执行该步骤直至得到文本结论（可能经历多轮 tool calls）
 		maxStepIter := 10
@@ -1797,6 +1815,7 @@ planLoop:
 				break
 			}
 			stepMsgs = append(stepMsgs, llm.Message{Role: "assistant", Content: resp.Message.Content, ToolCalls: resp.ToolCalls})
+			injectRefID(&stepMsgs[len(stepMsgs)-1], len(stepMsgs)-1)
 			var fetchedMediaParts []llm.ContentPart
 			for ti, tc := range resp.ToolCalls {
 				var toolResult string
@@ -1910,6 +1929,7 @@ planLoop:
 					}
 				}
 				stepMsgs = append(stepMsgs, llm.Message{Role: "tool", ToolCallID: tc.ID, Name: tc.Name, Content: toolResult})
+				injectRefID(&stepMsgs[len(stepMsgs)-1], len(stepMsgs)-1)
 				if planToolFailureCount >= planMaxToolFailures {
 					stepConclusion = "工具调用已连续失败 3 次，计划执行中止。"
 					if log != nil {
@@ -1931,6 +1951,7 @@ planLoop:
 				parts = append(parts, llm.ContentPart{Type: "text", Text: "已从链接获取以下媒体内容，请分析。"})
 				parts = append(parts, fetchedMediaParts...)
 				stepMsgs = append(stepMsgs, llm.Message{Role: "user", Content: "", ContentParts: parts})
+				injectRefID(&stepMsgs[len(stepMsgs)-1], len(stepMsgs)-1)
 				img, vid := countMediaParts(fetchedMediaParts)
 				if log != nil {
 					log.Info("[runPlanExecute fetch_media] 注入合成 user 消息: 图片=%d 视频=%d parts=%d", img, vid, len(parts))
@@ -2184,20 +2205,60 @@ func buildAllTools(callableAgents []CallableAgent, mcpTools []MCPToolRef, vision
 	return tools, mcpToolMap
 }
 
-// resolveRef 从 messages 中解析 $ref，格式：{"$ref":{"msg_index":3}} 或 {"$ref":{"msg_index":3,"path":"tool_calls.0.arguments"}}
-func resolveRef(messages []llm.Message, refMap map[string]interface{}) (string, error) {
-	idx, ok := refMap["msg_index"]
-	if !ok {
-		return "", fmt.Errorf("$ref missing msg_index")
+// injectRefID 在消息前注入 [ref:mi] 便于模型识别并引用，跳过 system（index 0）
+func injectRefID(msg *llm.Message, index int) {
+	if index == 0 {
+		return
 	}
+	refTag := "[ref:m" + strconv.Itoa(index) + "] "
+	if msg.Content != "" {
+		if !strings.HasPrefix(msg.Content, "[ref:m") {
+			msg.Content = refTag + msg.Content
+		}
+		return
+	}
+	if len(msg.ContentParts) > 0 {
+		for j := range msg.ContentParts {
+			if msg.ContentParts[j].Type == "text" && msg.ContentParts[j].Text != "" {
+				if !strings.HasPrefix(msg.ContentParts[j].Text, "[ref:m") {
+					msg.ContentParts[j].Text = refTag + msg.ContentParts[j].Text
+				}
+				return
+			}
+		}
+		msg.ContentParts = append([]llm.ContentPart{{Type: "text", Text: refTag}}, msg.ContentParts...)
+		return
+	}
+	msg.Content = refTag
+}
+
+// resolveRef 从 messages 中解析 $ref，支持 msg_index 或 id（如 m3）
+// 格式：{"$ref":{"msg_index":3}}、{"$ref":{"id":"m3"}}、{"$ref":{"id":"m2","path":"tool_calls.0.arguments"}}
+func resolveRef(messages []llm.Message, refMap map[string]interface{}) (string, error) {
 	var msgIndex int
-	switch v := idx.(type) {
-	case float64:
-		msgIndex = int(v)
-	case int:
-		msgIndex = v
-	default:
-		return "", fmt.Errorf("$ref msg_index must be number")
+	if idVal, ok := refMap["id"]; ok {
+		idStr, _ := idVal.(string)
+		if idStr != "" && (strings.HasPrefix(idStr, "m") || strings.HasPrefix(idStr, "M")) {
+			var n int
+			if _, err := fmt.Sscanf(idStr[1:], "%d", &n); err == nil {
+				msgIndex = n
+			} else {
+				return "", fmt.Errorf("$ref id %q must be format mN (e.g. m3)", idStr)
+			}
+		} else {
+			return "", fmt.Errorf("$ref id must be format mN (e.g. m3)")
+		}
+	} else if idx, ok := refMap["msg_index"]; ok {
+		switch v := idx.(type) {
+		case float64:
+			msgIndex = int(v)
+		case int:
+			msgIndex = v
+		default:
+			return "", fmt.Errorf("$ref msg_index must be number")
+		}
+	} else {
+		return "", fmt.Errorf("$ref must have msg_index or id (e.g. m3)")
 	}
 	if msgIndex < 0 || msgIndex >= len(messages) {
 		return "", fmt.Errorf("$ref msg_index %d out of range (messages len=%d)", msgIndex, len(messages))
@@ -2208,7 +2269,17 @@ func resolveRef(messages []llm.Message, refMap map[string]interface{}) (string, 
 		path = "content"
 	}
 	if path == "content" {
-		return msg.Content, nil
+		if msg.Content != "" {
+			return msg.Content, nil
+		}
+		// 多模态消息：拼接 text 部分
+		var sb strings.Builder
+		for _, p := range msg.ContentParts {
+			if p.Type == "text" && p.Text != "" {
+				sb.WriteString(p.Text)
+			}
+		}
+		return sb.String(), nil
 	}
 	if strings.HasPrefix(path, "tool_calls.") {
 		parts := strings.Split(path, ".")
@@ -2367,12 +2438,9 @@ func BuildEnhancedSystemPrompt(basePrompt string, callableAgents []CallableAgent
 			mcpRefBlock = `
 ### MCP 工具参数引用（$ref）
 
-当某个 MCP 工具参数需要填入**对话历史中已有的内容**（如上一轮工具调用的结果、assistant 的文本、或某次工具调用的参数）时，可使用 $ref 引用，由系统自动替换，避免重复生成大段内容：
+**每次**调用 MCP 工具前，先想一下：各参数中是否有**过长且可直接从历史消息中引用**的？可引用来源：**对话内容**（用户/assistant 的 content）、**工具返回结果**（某次 tool 消息的 content）、**工具调用参数**（某次 assistant 的 tool_call.arguments）。若某参数与上述任一来源一致或高度重合，用 $ref 引用而非重复生成，减少 token 消耗并避免误差。
 
-在参数值处填写 {"$ref": {"msg_index": N}} 表示使用 messages 中第 N 条消息的 content。
-或 {"$ref": {"msg_index": N, "path": "tool_calls.0.arguments"}} 表示使用第 N 条 assistant 消息中第 0 个 tool_call 的 arguments。
-
-msg_index 为 messages 数组下标（从 0 开始）。path 默认为 "content"；引用工具调用的参数时用 "tool_calls.序号.arguments"。
+每条消息前均有 [ref:mN] 标识，直接填 ID 即可：{"$ref": {"id": "m3"}} 表示第 3 条消息的 content；{"$ref": {"id": "m5", "path": "tool_calls.0.arguments"}} 表示第 5 条 assistant 中第 0 个 tool_call 的 arguments。path 默认为 "content"，引用工具参数时用 "tool_calls.序号.arguments"。
 `
 		}
 		if visionSupported {

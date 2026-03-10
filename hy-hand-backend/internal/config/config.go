@@ -14,6 +14,14 @@ type Config struct {
 	Dify     DifyConfig
 	Log      LogConfig
 	MCP      MCPConfig
+	JWT      JWTConfig
+}
+
+// JWTConfig JWT 认证配置
+type JWTConfig struct {
+	Secret        string
+	AccessExpiry  int // Access Token 过期时间（小时）
+	RefreshExpiry int // Refresh Token 过期时间（天）
 }
 
 // DatabaseConfig 数据库配置
@@ -81,6 +89,11 @@ func Load() (*Config, error) {
 			HeartbeatTimeout: getEnvInt("MCP_HEARTBEAT_TIMEOUT", 180),
 			PullScanInterval: getEnvInt("MCP_PULL_SCAN_INTERVAL", 30),
 			PullMaxFailures:  getEnvInt("MCP_PULL_MAX_FAILURES", 5),
+		},
+		JWT: JWTConfig{
+			Secret:        getEnv("JWT_SECRET", "hy-hand-default-jwt-secret-change-me"),
+			AccessExpiry:  getEnvInt("JWT_ACCESS_EXPIRY_HOURS", 2),
+			RefreshExpiry: getEnvInt("JWT_REFRESH_EXPIRY_DAYS", 7),
 		},
 	}, nil
 }

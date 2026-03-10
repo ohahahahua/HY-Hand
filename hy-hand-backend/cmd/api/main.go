@@ -35,7 +35,7 @@ func main() {
 	log.Println("Database migrated")
 
 	// 设置路由
-	r := api.SetupRoutes(database.DB)
+	r := api.SetupRoutes(database.DB, cfg)
 
 	// 启动服务器
 	addr := fmt.Sprintf(":%s", cfg.Server.APIPort)

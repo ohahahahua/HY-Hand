@@ -184,6 +184,55 @@ export interface ToolCall {
   created_at: string
 }
 
+// 用户相关类型
+export interface User {
+  id: string
+  username: string
+  email: string
+  role: 'admin' | 'user'
+  avatar: string
+  status: 'active' | 'disabled'
+  last_login_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface LoginForm {
+  username: string
+  password: string
+}
+
+export interface RegisterForm {
+  username: string
+  email?: string
+  password: string
+}
+
+export interface LoginResponse {
+  user: User
+  access_token: string
+  refresh_token: string
+  expires_in: number
+}
+
+export interface ChangePasswordForm {
+  old_password: string
+  new_password: string
+}
+
+export interface CreateUserForm {
+  username: string
+  email?: string
+  password: string
+  role?: string
+}
+
+export interface UpdateUserForm {
+  email?: string
+  role?: string
+  status?: string
+}
+
 // API 响应类型
 export interface ApiResponse<T = any> {
   data?: T

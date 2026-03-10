@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"log"
 
+	"github.com/google/uuid"
 	"github.com/hy-hand/backend/internal/config"
 	"github.com/hy-hand/backend/internal/database/models"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
@@ -91,6 +93,7 @@ func AutoMigrate() error {
 		&models.AgentCall{},
 		&models.LLMCall{},
 		&models.ToolCall{},
+		&models.User{},
 	)
 	if err != nil {
 		return err
@@ -104,6 +107,11 @@ func AutoMigrate() error {
 	// 初始化系统 Agent
 	if err := initSystemAgents(); err != nil {
 		log.Printf("Warning: failed to initialize system agents: %v", err)
+	}
+
+	// 初始化默认管理员用户
+	if err := initAdminUser(); err != nil {
+		log.Printf("Warning: failed to initialize admin user: %v", err)
 	}
 
 	return nil
@@ -172,6 +180,42 @@ func initSystemAgents() error {
 			}
 		}
 	}
+
+	return nil
+}
+
+// initAdminUser 初始化默认管理员用户（仅在无 admin 用户时创建）
+func initAdminUser() error {
+	var count int64
+	DB.Model(&models.User{}).Where("role = ?", models.RoleAdmin).Count(&count)
+	if count > 0 {
+		return nil
+	}
+
+	defaultPassword := "admin123"
+	hash, err := bcrypt.GenerateFromPassword([]byte(defaultPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("failed to hash default admin password: %w", err)
+	}
+
+	admin := &models.User{
+		ID:           uuid.New().String(),
+		Username:     "admin",
+		Email:        "admin@hy-hand.local",
+		PasswordHash: string(hash),
+		Role:         models.RoleAdmin,
+		Status:       models.UserStatusActive,
+	}
+
+	if err := DB.Create(admin).Error; err != nil {
+		return fmt.Errorf("failed to create default admin user: %w", err)
+	}
+
+	log.Printf("=== Default admin user created ===")
+	log.Printf("  Username: admin")
+	log.Printf("  Password: %s", defaultPassword)
+	log.Printf("  !! Please change the default password immediately !!")
+	log.Printf("==================================")
 
 	return nil
 }

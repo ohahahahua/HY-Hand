@@ -11,16 +11,19 @@ import (
 	"github.com/hy-hand/backend/internal/agent"
 	"github.com/hy-hand/backend/internal/api/handlers"
 	"github.com/hy-hand/backend/internal/api/middleware"
+	"github.com/hy-hand/backend/internal/config"
+	"github.com/hy-hand/backend/internal/database/models"
 	"github.com/hy-hand/backend/internal/llm"
 	"github.com/hy-hand/backend/internal/mcp"
 	"github.com/hy-hand/backend/internal/monitoring"
 	"github.com/hy-hand/backend/internal/registry"
+	"github.com/hy-hand/backend/internal/user"
 	"github.com/hy-hand/backend/pkg/logger"
 	"gorm.io/gorm"
 )
 
 // SetupRoutes 设置路由
-func SetupRoutes(db *gorm.DB) *gin.Engine {
+func SetupRoutes(db *gorm.DB, cfg *config.Config) *gin.Engine {
 	// 创建日志器
 	log := logger.NewLogger("info")
 
@@ -43,6 +46,7 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 	mcpService := mcp.NewService(db)
 	monitoringService := monitoring.NewService(db)
 	registryService := registry.NewService(logger.NewLogger("info"))
+	userService := user.NewService(db, cfg.JWT)
 
 	// Registry URL (当前服务器地址，需要包含 /api 前缀)
 	apiPort := os.Getenv("API_PORT")
@@ -70,8 +74,6 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 	mcpService.StartHeartbeatChecker(context.Background(), heartbeatTimeout)
 
 	// 服务启动后，自动尝试上线所有系统 Agent（异步执行）
-	// - 仅对标记为 is_system=true 的 Agent 生效
-	// - 且要求 Agent config 中已配置 llm_config_id
 	go agentService.AutoStartSystemAgents(context.Background())
 
 	// 初始化处理器
@@ -84,11 +86,27 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 	traefikHandler := handlers.NewTraefikHandler(registryService)
 	agentHandler := handlers.NewAgentHandler(agentService, llmConfigService, registryService, mcpService, monitoringService)
 	deepResearchHandler := handlers.NewDeepResearchHandler(llmConfigService)
+	authHandler := handlers.NewAuthHandler(userService)
+	userHandler := handlers.NewUserHandler(userService)
+
+	// JWT 认证中间件
+	jwtAuth := middleware.JWTAuth(userService)
+	adminOnly := middleware.RequireRole(models.RoleAdmin)
 
 	// API 路由
 	api := r.Group("/api")
 	{
-		// Registry 管理
+		// ===== 公开端点（无需认证） =====
+
+		// 认证接口
+		auth := api.Group("/auth")
+		{
+			auth.POST("/login", authHandler.Login)
+			auth.POST("/register", authHandler.Register)
+			auth.POST("/refresh", authHandler.RefreshToken)
+		}
+
+		// Registry 管理（Agent 容器内部调用，不加 JWT）
 		registryGroup := api.Group("/registry")
 		{
 			registryGroup.GET("/agents", registryHandler.ListAgents)
@@ -101,104 +119,21 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 			registryGroup.GET("/stats", registryHandler.GetStats)
 		}
 
-		// Gateway 网关 - 路由转发（保留用于直接访问，生产环境建议使用 Traefik）
+		// Gateway 网关（内部服务调用，不加 JWT）
 		gateway := api.Group("/gateway")
 		{
-			gateway.GET("/routes", gatewayHandler.ListRoutes)         // 列出所有路由
-			gateway.GET("/:agent_id", gatewayHandler.GetAgentInfo)    // 获取 Agent 信息
-			gateway.POST("/:agent_id", gatewayHandler.ForwardMessage) // 转发消息到 Agent
-			gateway.Any("/:agent_id/*path", gatewayHandler.Forward)   // 转发任意请求
+			gateway.GET("/routes", gatewayHandler.ListRoutes)
+			gateway.GET("/:agent_id", gatewayHandler.GetAgentInfo)
+			gateway.POST("/:agent_id", gatewayHandler.ForwardMessage)
+			gateway.Any("/:agent_id/*path", gatewayHandler.Forward)
 		}
 
-		// Traefik 配置查询（HTTP Provider 已弃用，改用 File Provider）
-		// 保留这些端点用于调试和前端显示
-		traefik := api.Group("/traefik")
-		{
-			traefik.GET("/config", traefikHandler.GetConfig)       // [已弃用] 原 HTTP Provider 端点，现仅用于调试
-			traefik.GET("/routes", traefikHandler.ListAgentRoutes) // 列出 Agent 路由（供前端）
-		}
-
-		// Agent 管理
-		agents := api.Group("/agents")
-		{
-			agents.GET("", agentHandler.ListAgents)
-			agents.POST("", agentHandler.CreateAgent)
-			agents.GET("/:id", agentHandler.GetAgent)
-			agents.PUT("/:id", agentHandler.UpdateAgent)
-			agents.DELETE("/:id", agentHandler.DeleteAgent)
-			agents.POST("/:id/start", agentHandler.StartAgent)
-			agents.POST("/:id/stop", agentHandler.StopAgent)
-			agents.POST("/:id/execute", agentHandler.ExecuteTask)
-			agents.POST("/:id/test", agentHandler.TestChat)
-			agents.GET("/:id/bootstrap", agentHandler.GetAgentBootstrap)                     // Agent 容器启动配置
-			agents.GET("/export", agentHandler.ExportAgents)                                 // 导出所有 Agent
-			agents.POST("/import", agentHandler.ImportAgents)                                // 导入 Agent
-			agents.POST("/extract-capabilities", agentHandler.ExtractCapabilities)           // 从提示词提取能力（使用系统 Agent）
-			agents.GET("/model-capabilities", agentHandler.GetModelCapabilities)             // 获取模型预定义能力（无需调用 LLM）
-			agents.POST("/capabilities-combined", agentHandler.GetAgentCapabilitiesCombined) // 综合获取能力
-			agents.GET("/system-agent/status", agentHandler.GetSystemAgentStatus)            // 获取系统 Agent 状态
-			agents.POST("/system-agent/reset", agentHandler.ResetSystemAgentConfig)          // 恢复系统 Agent 默认配置
-		}
-
-		// LLM 配置管理
-		llm := api.Group("/llm")
-		{
-			llm.GET("/configs", llmHandler.ListConfigs)
-			llm.POST("/configs", llmHandler.CreateConfig)
-			llm.GET("/configs/:id", llmHandler.GetConfig)
-			llm.PUT("/configs/:id", llmHandler.UpdateConfig)
-			llm.PATCH("/configs/:id/enabled", llmHandler.ToggleEnabled)
-			llm.DELETE("/configs/:id", llmHandler.DeleteConfig)
-			llm.GET("/providers", llmHandler.GetProviders)
-			llm.POST("/fetch-models", llmHandler.FetchModels)
-			llm.POST("/test-proxy", llmHandler.TestProxy)
-			llm.GET("/configs/export", llmHandler.ExportConfigs)                   // 导出所有 LLM 配置
-			llm.POST("/configs/import", llmHandler.ImportConfigs)                  // 导入 LLM 配置
-			llm.GET("/configs/:id/capabilities", llmHandler.GetConfigCapabilities) // 获取配置的能力
-			llm.GET("/capabilities", llmHandler.GetCapabilities)                   // 获取所有能力定义
-			llm.GET("/model-capabilities", llmHandler.GetModelCapabilities)        // 获取模型能力
-		}
-
-		// Deep Research（Gemini 深度研究）
-		research := api.Group("/research")
-		{
-			research.POST("/start", deepResearchHandler.StartResearch)                  // 启动研究任务
-			research.POST("/stream", deepResearchHandler.StreamResearch)                // 流式研究（SSE）
-			research.GET("/tasks", deepResearchHandler.ListResearchTasks)               // 列出所有任务
-			research.GET("/tasks/:task_id", deepResearchHandler.GetResearchStatus)      // 获取任务状态
-			research.POST("/tasks/:task_id/cancel", deepResearchHandler.CancelResearch) // 取消任务
-			research.DELETE("/tasks/:task_id", deepResearchHandler.DeleteResearchTask)  // 删除任务
-		}
-
-		// MCP Server 管理（内部管理接口）
-		mcpGroup := api.Group("/mcp")
-		{
-			mcpGroup.GET("/servers", mcpHandler.ListMCPServers)
-			mcpGroup.POST("/servers", mcpHandler.CreateMCPServer)
-			mcpGroup.POST("/servers/parse-url", mcpHandler.ParseServerFromURL) // 从 URL 解析 MCP Server
-			mcpGroup.GET("/servers/:id", mcpHandler.GetMCPServer)
-			mcpGroup.GET("/servers/:id/tools/live", mcpHandler.GetMCPServerToolsLive) // 实时调用 MCP 获取工具列表
-			mcpGroup.PUT("/servers/:id", mcpHandler.UpdateMCPServer)
-			mcpGroup.DELETE("/servers/:id", mcpHandler.DeleteMCPServer)
-			mcpGroup.POST("/servers/:id/refresh", mcpHandler.RefreshMCPServer) // 手动刷新 MCP Server 信息
-
-			// Agent 绑定
-			mcpGroup.POST("/bindings", mcpHandler.BindAgent)
-			mcpGroup.DELETE("/bindings", mcpHandler.UnbindAgent)
-			mcpGroup.GET("/agents/:agent_id/servers", mcpHandler.GetAgentMCPServers)
-			mcpGroup.GET("/agents/:agent_id/bindings", mcpHandler.GetAgentBindings)
-		}
-
-		// 外部 MCP 注册接口（Push 模式）
+		// 外部 MCP 注册接口（Push 模式，使用自有认证）
 		externalMCP := api.Group("/external/mcp")
 		{
-			// API 文档（无需认证）
 			externalMCP.GET("/docs", mcpExternalHandler.APIDocs)
-
-			// 注册接口（需要 API Key）
 			externalMCP.POST("/register", middleware.APIKeyAuth(), mcpExternalHandler.Register)
 
-			// 以下接口需要 MCP Token 认证
 			tokenAuth := externalMCP.Group("", middleware.MCPTokenAuth(mcpService))
 			{
 				tokenAuth.POST("/heartbeat", mcpExternalHandler.Heartbeat)
@@ -207,29 +142,144 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 			}
 		}
 
-		// 任务监控
-		monitoring := api.Group("/monitoring")
+		// ===== 需要登录的端点 =====
+		authenticated := api.Group("", jwtAuth)
 		{
-			// 会话管理
-			monitoring.POST("/sessions", monitoringHandler.CreateSession)
-			monitoring.GET("/sessions", monitoringHandler.ListSessions)
-			monitoring.GET("/sessions/:session_id", monitoringHandler.GetSession)
-			monitoring.PATCH("/sessions/:session_id/metadata", monitoringHandler.UpdateSessionMetadata)
-			monitoring.POST("/sessions/:session_id/close", monitoringHandler.CloseSession)
-			monitoring.PUT("/sessions/:session_id/messages", monitoringHandler.SaveSessionMessages)
-			monitoring.GET("/sessions/:session_id/messages", monitoringHandler.GetSessionMessages)
-			monitoring.GET("/sessions/:session_id/graph", monitoringHandler.GetSessionGraph)
+			// 认证用户自身操作
+			authMe := authenticated.Group("/auth")
+			{
+				authMe.GET("/me", authHandler.GetMe)
+				authMe.PUT("/profile", authHandler.UpdateProfile)
+				authMe.PUT("/password", authHandler.ChangePassword)
+			}
 
-			// 任务查询
-			monitoring.GET("/tasks", monitoringHandler.ListTasks)
-			monitoring.GET("/tasks/:task_id", monitoringHandler.GetTask)
-			monitoring.GET("/tasks/:task_id/agent-calls", monitoringHandler.GetAgentCalls)
-			monitoring.GET("/tasks/:task_id/llm-calls", monitoringHandler.GetLLMCalls)
-			monitoring.GET("/tasks/:task_id/tool-calls", monitoringHandler.GetToolCalls)
-			// 查询接口（不需要 task_id）
-			monitoring.GET("/agent-calls", monitoringHandler.QueryAgentCalls)
-			monitoring.GET("/llm-calls", monitoringHandler.QueryLLMCalls)
-			monitoring.GET("/tool-calls", monitoringHandler.QueryToolCalls)
+			// Traefik 配置查询（只读）
+			traefik := authenticated.Group("/traefik")
+			{
+				traefik.GET("/config", traefikHandler.GetConfig)
+				traefik.GET("/routes", traefikHandler.ListAgentRoutes)
+			}
+
+			// Agent 管理 - 读取和测试对所有用户开放
+			agentsRead := authenticated.Group("/agents")
+			{
+				agentsRead.GET("", agentHandler.ListAgents)
+				agentsRead.GET("/:id", agentHandler.GetAgent)
+				agentsRead.POST("/:id/test", agentHandler.TestChat)
+				agentsRead.GET("/:id/bootstrap", agentHandler.GetAgentBootstrap)
+				agentsRead.GET("/model-capabilities", agentHandler.GetModelCapabilities)
+				agentsRead.GET("/system-agent/status", agentHandler.GetSystemAgentStatus)
+			}
+
+			// Agent 管理 - 写操作仅管理员
+			agentsWrite := authenticated.Group("/agents", adminOnly)
+			{
+				agentsWrite.POST("", agentHandler.CreateAgent)
+				agentsWrite.PUT("/:id", agentHandler.UpdateAgent)
+				agentsWrite.DELETE("/:id", agentHandler.DeleteAgent)
+				agentsWrite.POST("/:id/start", agentHandler.StartAgent)
+				agentsWrite.POST("/:id/stop", agentHandler.StopAgent)
+				agentsWrite.POST("/:id/execute", agentHandler.ExecuteTask)
+				agentsWrite.GET("/export", agentHandler.ExportAgents)
+				agentsWrite.POST("/import", agentHandler.ImportAgents)
+				agentsWrite.POST("/extract-capabilities", agentHandler.ExtractCapabilities)
+				agentsWrite.POST("/capabilities-combined", agentHandler.GetAgentCapabilitiesCombined)
+				agentsWrite.POST("/system-agent/reset", agentHandler.ResetSystemAgentConfig)
+			}
+
+			// LLM 配置 - 读取对所有用户开放
+			llmRead := authenticated.Group("/llm")
+			{
+				llmRead.GET("/configs", llmHandler.ListConfigs)
+				llmRead.GET("/configs/:id", llmHandler.GetConfig)
+				llmRead.GET("/providers", llmHandler.GetProviders)
+				llmRead.GET("/configs/:id/capabilities", llmHandler.GetConfigCapabilities)
+				llmRead.GET("/capabilities", llmHandler.GetCapabilities)
+				llmRead.GET("/model-capabilities", llmHandler.GetModelCapabilities)
+			}
+
+			// LLM 配置 - 写操作仅管理员
+			llmWrite := authenticated.Group("/llm", adminOnly)
+			{
+				llmWrite.POST("/configs", llmHandler.CreateConfig)
+				llmWrite.PUT("/configs/:id", llmHandler.UpdateConfig)
+				llmWrite.PATCH("/configs/:id/enabled", llmHandler.ToggleEnabled)
+				llmWrite.DELETE("/configs/:id", llmHandler.DeleteConfig)
+				llmWrite.POST("/fetch-models", llmHandler.FetchModels)
+				llmWrite.POST("/test-proxy", llmHandler.TestProxy)
+				llmWrite.GET("/configs/export", llmHandler.ExportConfigs)
+				llmWrite.POST("/configs/import", llmHandler.ImportConfigs)
+			}
+
+			// Deep Research（所有用户可用）
+			research := authenticated.Group("/research")
+			{
+				research.POST("/start", deepResearchHandler.StartResearch)
+				research.POST("/stream", deepResearchHandler.StreamResearch)
+				research.GET("/tasks", deepResearchHandler.ListResearchTasks)
+				research.GET("/tasks/:task_id", deepResearchHandler.GetResearchStatus)
+				research.POST("/tasks/:task_id/cancel", deepResearchHandler.CancelResearch)
+				research.DELETE("/tasks/:task_id", deepResearchHandler.DeleteResearchTask)
+			}
+
+			// MCP Server 管理 - 读取对所有用户开放
+			mcpRead := authenticated.Group("/mcp")
+			{
+				mcpRead.GET("/servers", mcpHandler.ListMCPServers)
+				mcpRead.GET("/servers/:id", mcpHandler.GetMCPServer)
+				mcpRead.GET("/servers/:id/tools/live", mcpHandler.GetMCPServerToolsLive)
+				mcpRead.GET("/agents/:agent_id/servers", mcpHandler.GetAgentMCPServers)
+				mcpRead.GET("/agents/:agent_id/bindings", mcpHandler.GetAgentBindings)
+			}
+
+			// MCP Server 管理 - 写操作仅管理员
+			mcpWrite := authenticated.Group("/mcp", adminOnly)
+			{
+				mcpWrite.POST("/servers", mcpHandler.CreateMCPServer)
+				mcpWrite.POST("/servers/parse-url", mcpHandler.ParseServerFromURL)
+				mcpWrite.PUT("/servers/:id", mcpHandler.UpdateMCPServer)
+				mcpWrite.DELETE("/servers/:id", mcpHandler.DeleteMCPServer)
+				mcpWrite.POST("/servers/:id/refresh", mcpHandler.RefreshMCPServer)
+				mcpWrite.POST("/bindings", mcpHandler.BindAgent)
+				mcpWrite.DELETE("/bindings", mcpHandler.UnbindAgent)
+			}
+
+			// 任务监控（所有用户可读）
+			monitoringGroup := authenticated.Group("/monitoring")
+			{
+				monitoringGroup.GET("/sessions", monitoringHandler.ListSessions)
+				monitoringGroup.GET("/sessions/:session_id", monitoringHandler.GetSession)
+				monitoringGroup.GET("/sessions/:session_id/messages", monitoringHandler.GetSessionMessages)
+				monitoringGroup.GET("/sessions/:session_id/graph", monitoringHandler.GetSessionGraph)
+				monitoringGroup.GET("/tasks", monitoringHandler.ListTasks)
+				monitoringGroup.GET("/tasks/:task_id", monitoringHandler.GetTask)
+				monitoringGroup.GET("/tasks/:task_id/agent-calls", monitoringHandler.GetAgentCalls)
+				monitoringGroup.GET("/tasks/:task_id/llm-calls", monitoringHandler.GetLLMCalls)
+				monitoringGroup.GET("/tasks/:task_id/tool-calls", monitoringHandler.GetToolCalls)
+				monitoringGroup.GET("/agent-calls", monitoringHandler.QueryAgentCalls)
+				monitoringGroup.GET("/llm-calls", monitoringHandler.QueryLLMCalls)
+				monitoringGroup.GET("/tool-calls", monitoringHandler.QueryToolCalls)
+			}
+
+			// 监控写操作仅管理员
+			monitoringWrite := authenticated.Group("/monitoring", adminOnly)
+			{
+				monitoringWrite.POST("/sessions", monitoringHandler.CreateSession)
+				monitoringWrite.PATCH("/sessions/:session_id/metadata", monitoringHandler.UpdateSessionMetadata)
+				monitoringWrite.POST("/sessions/:session_id/close", monitoringHandler.CloseSession)
+				monitoringWrite.PUT("/sessions/:session_id/messages", monitoringHandler.SaveSessionMessages)
+			}
+
+			// ===== 管理员专用端点 =====
+			adminGroup := authenticated.Group("/users", adminOnly)
+			{
+				adminGroup.GET("", userHandler.ListUsers)
+				adminGroup.POST("", userHandler.CreateUser)
+				adminGroup.GET("/:id", userHandler.GetUser)
+				adminGroup.PUT("/:id", userHandler.UpdateUser)
+				adminGroup.DELETE("/:id", userHandler.DeleteUser)
+				adminGroup.POST("/:id/reset-password", userHandler.ResetPassword)
+			}
 		}
 	}
 
@@ -246,16 +296,18 @@ func SetupRoutes(db *gorm.DB) *gin.Engine {
 	r.GET("/info", func(c *gin.Context) {
 		c.JSON(200, gin.H{
 			"name":        "HY-Hand Backend API",
-			"version":     "1.1.0",
+			"version":     "1.2.0",
 			"description": "Agent 管理平台后端服务",
 			"endpoints": map[string]int{
-				"agent":        8,
+				"auth":         6,
+				"agent":        16,
 				"registry":     8,
-				"llm":          6,
-				"mcp":          9,
+				"llm":          14,
+				"mcp":          12,
 				"mcp_external": 4,
-				"monitoring":   11,
-				"system":       3,
+				"monitoring":   16,
+				"users":        6,
+				"system":       2,
 			},
 		})
 	})
