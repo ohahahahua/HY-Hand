@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"fmt"
 	"sync"
 	"time"
@@ -24,6 +26,7 @@ type Service struct {
 	agentsMu         sync.RWMutex
 	registryURL      string
 	containerManager *container.Manager
+	bootstrapTokens sync.Map // Agent ID -> 本次容器启动凭证
 }
 
 // NewService 创建 Agent 服务
@@ -122,6 +125,15 @@ func (s *Service) CreateAgent(config *models.Agent) error {
 	return s.db.Create(config).Error
 }
 
+// LoadKnowledge returns the immutable passages bound to an Agent.
+func (s *Service) LoadKnowledge(revision string) (models.JSONRaw, error) {
+	var item models.KnowledgeRevision
+	if err := s.db.First(&item, "revision = ?", revision).Error; err != nil {
+		return nil, err
+	}
+	return item.Sections, nil
+}
+
 // GetAgent 获取 Agent 配置
 func (s *Service) GetAgent(id string) (*models.Agent, error) {
 	var agent models.Agent
@@ -203,13 +215,16 @@ func (s *Service) startAgentInContainer(ctx context.Context, agentConfig *models
 	// 创建容器配置（只传递最小必要信息，Agent 启动后通过 API 获取完整配置）
 	// 不需要分配外部端口，容器只在 Docker 网络内部通信，外部通过 Traefik 路由
 	containerConfig := &container.AgentContainerConfig{
+		BootstrapToken: rand.Text(),
 		ID:    agentConfig.ID,
 		Name:  agentConfig.Name,
 		Proxy: proxy,
 	}
 	
 	// 启动容器
+	s.bootstrapTokens.Store(agentConfig.ID, containerConfig.BootstrapToken)
 	if err := s.containerManager.StartAgent(ctx, containerConfig); err != nil {
+		s.bootstrapTokens.CompareAndDelete(agentConfig.ID, containerConfig.BootstrapToken)
 		return fmt.Errorf("failed to start agent container: %w", err)
 	}
 	
@@ -236,6 +251,7 @@ func (s *Service) StopAgent(ctx context.Context, id string) error {
 		// 容器可能不存在，记录警告但继续更新数据库
 		s.logger.Warn("Failed to stop agent container: %v", err)
 	}
+	s.bootstrapTokens.Delete(id)
 	
 	// 更新数据库状态
 	agentConfig, err := s.GetAgent(id)
@@ -403,6 +419,11 @@ func (s *Service) AutoStartSystemAgents(ctx context.Context) {
 			s.logger.Info("Agent %s auto-started successfully", agent.ID)
 		}
 	}
+}
+
+func (s *Service) ValidBootstrapToken(id, token string) bool {
+	expected, ok := s.bootstrapTokens.Load(id)
+	return ok && token != "" && subtle.ConstantTimeCompare([]byte(token), []byte(expected.(string))) == 1
 }
 
 // Close 关闭服务，清理资源

@@ -27,6 +27,7 @@ type Manager struct {
 
 // AgentContainerConfig Agent 容器配置（最小启动信息，完整配置由 Agent 通过 API 获取）
 type AgentContainerConfig struct {
+	BootstrapToken string `json:"-"`
 	ID    string `json:"id"`    // Agent ID
 	Name  string `json:"name"`  // Agent 名称（用于容器标签）
 	Proxy string `json:"proxy"` // 代理地址（可选，如 http://host.docker.internal:7897）
@@ -103,6 +104,7 @@ func (m *Manager) StartAgent(ctx context.Context, config *AgentContainerConfig) 
 		externalURLBase = "http://localhost:8081" // 默认值
 	}
 	env := []string{
+		"AGENT_BOOTSTRAP_TOKEN=" + config.BootstrapToken,
 		fmt.Sprintf("AGENT_ID=%s", config.ID),
 		fmt.Sprintf("API_BASE_URL=%s", m.registryURL),          // 主服务 API 地址
 		fmt.Sprintf("AGENT_EXTERNAL_URL_BASE=%s", externalURLBase), // 外部访问 URL 前缀

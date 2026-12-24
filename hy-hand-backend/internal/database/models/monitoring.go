@@ -15,8 +15,8 @@ type Session struct {
 	ID        string     `gorm:"type:varchar(100);primaryKey" json:"id"`
 	AgentID   string     `gorm:"type:varchar(100);index:idx_session_agent_id" json:"agent_id"` // 发起对话的 Agent ID
 	Status    string     `gorm:"type:varchar(50);not null;default:'active'" json:"status"`     // "active", "closed"
-	Metadata  JSONB      `gorm:"type:jsonb" json:"metadata"`                                    // 第三方接口信息等扩展字段
-	Messages  JSONRaw    `gorm:"type:jsonb" json:"messages"`                                    // 对话消息记录（完整 ChatMessage[] 结构，用于还原会话）
+	Metadata  JSONB      `gorm:"type:jsonb" json:"metadata"`                                   // 第三方接口信息等扩展字段
+	Messages  JSONRaw    `gorm:"type:jsonb" json:"messages"`                                   // 对话消息记录（完整 ChatMessage[] 结构，用于还原会话）
 	CreatedAt time.Time  `json:"created_at"`
 	UpdatedAt time.Time  `json:"updated_at"`
 	ClosedAt  *time.Time `json:"closed_at"`
@@ -78,18 +78,28 @@ func (Session) TableName() string {
 
 // TaskExecution 任务执行记录
 type TaskExecution struct {
-	ID         string     `gorm:"type:varchar(100);primaryKey" json:"id"`
-	TaskID     string     `gorm:"type:varchar(100);not null;index:idx_task_id" json:"task_id"`
-	SessionID  string     `gorm:"type:varchar(100);index:idx_session_id" json:"session_id"`
-	UserInput  string     `gorm:"type:text" json:"user_input"`
-	Status     string     `gorm:"type:varchar(50);not null;index:idx_status" json:"status"` // "running", "completed", "failed"
-	StartTime  time.Time  `gorm:"not null;index:idx_start_time" json:"start_time"`
-	EndTime    *time.Time `json:"end_time"`
-	Duration   int64      `json:"duration"` // 毫秒
-	RootSpanID string     `gorm:"type:varchar(100)" json:"root_span_id"`
-	Error      string     `gorm:"type:text" json:"error"`
-	Result     JSONB      `gorm:"type:jsonb" json:"result"`
-	CreatedAt  time.Time  `json:"created_at"`
+	ID                string     `gorm:"type:varchar(100);primaryKey" json:"id"`
+	TaskID            string     `gorm:"type:varchar(100);not null;index:idx_task_id" json:"task_id"`
+	SessionID         string     `gorm:"type:varchar(100);index:idx_session_id" json:"session_id"`
+	UserInput         string     `gorm:"type:text" json:"user_input"`
+	Status            string     `gorm:"type:varchar(50);not null;index:idx_status" json:"status"` // "running", "completed", "failed"
+	StartTime         time.Time  `gorm:"not null;index:idx_start_time" json:"start_time"`
+	EndTime           *time.Time `json:"end_time"`
+	Duration          int64      `json:"duration"` // 毫秒
+	RootSpanID        string     `gorm:"type:varchar(100)" json:"root_span_id"`
+	Error             string     `gorm:"type:text" json:"error"`
+	Result            JSONB      `gorm:"type:jsonb" json:"result"`
+	CreatedAt         time.Time  `json:"created_at"`
+	Managed           bool       `gorm:"not null;default:false;index" json:"managed"`
+	ParentTaskID      string     `gorm:"type:varchar(100);index" json:"parent_task_id,omitempty"`
+	ParentCallbackID  string     `gorm:"type:varchar(100)" json:"parent_callback_id,omitempty"`
+	Depth             int        `gorm:"not null;default:0" json:"depth,omitempty"`
+	ActiveAttemptID   string     `gorm:"type:varchar(100)" json:"active_attempt_id,omitempty"`
+	CurrentCallbackID string     `gorm:"type:varchar(100)" json:"current_callback_id,omitempty"`
+	WaitKind          string     `gorm:"type:varchar(50)" json:"wait_kind,omitempty"`
+	StateVersion      int64      `gorm:"not null;default:0" json:"state_version"`
+	DeadlineAt        *time.Time `json:"deadline_at,omitempty"`
+	UpdatedAt         time.Time  `json:"updated_at"`
 }
 
 // TableName 指定表名
@@ -123,8 +133,15 @@ func (AgentCall) TableName() string {
 
 // Message 消息结构
 type Message struct {
-	Role    string `json:"role"` // "system", "user", "assistant"
-	Content string `json:"content"`
+	Role           string             `json:"role"` // "system", "user", "assistant"
+	Content        string             `json:"content"`
+	RequestedTools []ModelToolRequest `json:"requested_tools,omitempty"`
+}
+
+// ModelToolRequest describes what the model requested, before execution.
+type ModelToolRequest struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
 }
 
 // TokenUsage Token 使用量

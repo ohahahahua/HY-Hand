@@ -1,0 +1,45 @@
+{
+  "marketplace": "US",
+  "checked_on": "2026-12-24",
+  "products": {
+    "B0BPHK2S3H": {
+      "brand": "GRAPENT",
+      "title": "High-waisted stretch wide-leg jeans",
+      "variant": {"color": "Azure Mood", "size": "Large / US 12–14"},
+      "rise": "high",
+      "leg": "wide / flare",
+      "inseam_in": 29,
+      "stretch": "stretch denim",
+      "fabric": null,
+      "size_guidance": {"type": "label_to_us_size", "values": {"XS": "0–2", "S": "4–6", "M": "8–10", "L": "12–14", "XL": "16–18", "2XL": "20–22"}},
+      "features": ["elastic drawstring waistband", "five pockets"],
+      "source_url": "https://dealhurryup.com/product/B0BPHK2S3H/wide-leg-jeans.html"
+    },
+    "B0HV4BJ9Z4": {
+      "brand": "Sidefeel",
+      "title": "High-waisted stretch wide-leg denim pants",
+      "variant": {"color": "Bluing", "size": "US 10"},
+      "rise": "high",
+      "leg": "wide / full length",
+      "inseam_in": null,
+      "stretch": "stretch denim",
+      "fabric": {"cotton_pct": 65, "polyester_pct": 33, "elastane_pct": 2},
+      "size_guidance": null,
+      "features": ["front panel seams", "pockets"],
+      "source_url": "https://www.getfindsy.com/deals/sidefeel-women-jeans-high-waisted-wide-leg-stretchy-denim-pants-b0hv4bj9z4"
+    },
+    "B0H5VHTN2Z": {
+      "brand": "luvamia",
+      "title": "High-waisted baggy wide-leg jeans",
+      "variant": {"color": "Darkness Blue", "size": "Large / US 12–14"},
+      "rise": "high",
+      "leg": "baggy wide leg",
+      "inseam_in": 29.5,
+      "stretch": "stretch denim",
+      "fabric": null,
+      "size_guidance": {"type": "label_to_us_size", "values": {"S": "4–6", "M": "8–10", "L": "12–14", "XL": "16–18", "2XL": "20–22"}},
+      "features": ["adjustable waist buttons", "five pockets"],
+      "source_url": "https://snipbucks.com/deal/463B9EAB"
+    }
+  }
+}

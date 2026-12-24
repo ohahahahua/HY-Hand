@@ -14,6 +14,7 @@
 - [ADR 008: MCP 管理工具和多对多绑定](./008-mcp-management.md) - MCP Server 管理和 Agent 绑定
 - [ADR 009: 任务监控和可观测性](./009-task-monitoring.md) - 监控数据收集、调用链追踪、性能分析
 - [ADR 010: 统一 Agent 测试与上线调用逻辑](./010-unified-agent-chat-logic.md) - 测试与上线共用核心执行函数、统一 A2A 调用、统一 Steps
+- [ADR 011: 异步任务执行与持久化回调机制](./011-async-task-callback-runtime.md) - 任务队列、挂起恢复、审批及调用图状态设计（设计草案）
 
 ## ADR 格式
 

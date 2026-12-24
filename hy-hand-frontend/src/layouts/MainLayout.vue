@@ -91,6 +91,9 @@
                     </el-tag>
                   </div>
                 </el-dropdown-item>
+                <el-dropdown-item command="skill">
+                  <el-icon><Connection /></el-icon> 安装 Skill
+                </el-dropdown-item>
                 <el-dropdown-item divided command="password">
                   <el-icon><Lock /></el-icon> 修改密码
                 </el-dropdown-item>
@@ -111,6 +114,8 @@
         </router-view>
       </el-main>
     </el-container>
+
+    <SkillCredentialsDialog v-model="skillDialogVisible" :is-admin="authStore.isAdmin" />
 
     <!-- 修改密码对话框 -->
     <el-dialog v-model="passwordDialogVisible" title="修改密码" width="420px" :close-on-click-modal="false">
@@ -140,6 +145,7 @@ import { ElMessage } from 'element-plus'
 import type { FormInstance, FormRules } from 'element-plus'
 import { useAuthStore } from '@/stores/auth'
 import { authApi } from '@/api/auth'
+import SkillCredentialsDialog from '@/views/automation/SkillCredentialsDialog.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -168,22 +174,26 @@ onUnmounted(() => {
 // 菜单路由 - 根据角色过滤 adminOnly 路由
 const menuRoutes = computed(() => {
   return router.getRoutes().filter((r: any) => {
-    if (!r.meta?.title || r.path === '/' || r.meta?.hidden) return false
+    if (!r.meta?.title || r.path === '/' || r.meta?.hidden || r.aliasOf) return false
     if (r.meta?.public) return false
     if (r.meta?.adminOnly && !authStore.isAdmin) return false
     return true
   })
 })
 
-const activeMenu = computed(() => route.path)
+const activeMenu = computed(() => String(route.meta.activeMenu || route.path))
 
 const currentTitle = computed(() => (route.meta?.title as string) || 'HY-Hand')
 
 const handleRefresh = () => router.go(0)
+const skillDialogVisible = ref(false)
 
 // 用户下拉菜单
 function handleUserCommand(command: string) {
   switch (command) {
+    case 'skill':
+      skillDialogVisible.value = true
+      break
     case 'password':
       passwordDialogVisible.value = true
       break

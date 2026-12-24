@@ -1,0 +1,16 @@
+HY-Hand Builder 安装与连接
+
+个人接入：从本机或 HTTPS 打开 HY-Hand，右上角用户名 → 安装 Skill。管理员可为每个客户端生成独立 Token，选择有效期、查看状态及撤销。完整 Token 和安装命令只在生成时显示。公网 HTTP 页面可下载安装包，签发及使用管理 Token 需要 HTTPS。
+
+Windows 安装命令会安装 Skill 和 stdio MCP，使用当前用户的 Windows 加密凭证存储。如果检测到 Codex CLI，命令会注册独立的 MCP 配置。其他支持 stdio 的客户端可使用安装输出的 mcp.json，再按客户端要求安装 Skill 目录。重开会话后，先调用 get_builder_skill 和 list_resources。
+
+macOS、Linux 或不使用安装脚本的客户端：下载 MCP 客户端 ZIP，解压后为 scripts/agent-mcp 建立 Python 3.11+ 环境并安装 requirements.txt。使用 Python 的绝对路径为 command，args 为 -I、-X、utf8 和 server.py 的绝对路径。在客户端的安全环境配置中设置 HY_HAND_URL（平台 HTTPS 地址，无 /api）和 HY_HAND_ACCESS_TOKEN（页面签发的 Skill Token）。用不同的 HY_HAND_STATE 目录分别保存不同平台的工作流状态。只支持远程 MCP 的云端客户端仍需要部署方提供受保护的 MCP 地址。
+
+1. 下载平台「自动化 → Skill 接入」中的 ZIP。解压后保留 hy-hand-builder 目录，目录内应直接包含 SKILL.md 和 example.json。
+2. Codex 可将目录放到用户的 ~/.codex/skills/ 下，或放到目标仓库的 .agents/skills/ 下。Windows 本机已有的用户目录是 %USERPROFILE%/.codex/skills/。重开工作区会话后，可请求使用 hy-hand-builder。其他客户端按各自的 Agent Skills 安装方式导入整个目录。不能安装 Skill 的客户端可通过 MCP 的 get_builder_skill 读取同一份说明。
+3. 安装 Skill 后还需连接 HY-Hand 管理 MCP。已能调用 hy_hand 的 list_resources 或 list_schedules 时，可继续使用现有连接。工作流、MCP 及定时任务的管理功能需要 HY-Hand 管理权限。不要把登录令牌、管理令牌或模型密钥写入提示词。
+4. 同机客户端可使用 stdio。在 HY-Hand 源码目录下为 scripts/agent-mcp 建立 Python 3.11+ 虚拟环境，安装该目录 requirements.txt，再按 scripts/agent-mcp/README.md 登录。MCP command 使用虚拟环境 Python 的绝对路径，args 使用 -I -X utf8 和 server.py 的绝对路径。Codex 可将配置写入工作区 .codex/config.toml 的 mcp_servers.hy_hand。
+5. 同机且支持 Streamable HTTP 的客户端，可按 README 启动带独立 Bearer 令牌的管理服务，连接 http://127.0.0.1:8765/mcp。该地址只监听宿主机。云端客户端需要部署方提供已授权、可达且受保护的 MCP 入口，localhost 在客户端和服务器分别指向各自环境。
+
+安装后可试着发一句：
+使用 hy-hand-builder，先尝试 list_resources 和 list_schedules。帮我把指定 Agent 的只读对账保存成工作日北京时间 09:00 的定时任务草稿，并给出 Cron 和下次运行时间。暂不启用。

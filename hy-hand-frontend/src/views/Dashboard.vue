@@ -79,14 +79,19 @@
       <template #header>
         <div class="card-header">
           <span>最近任务</span>
-          <el-button text type="primary" @click="router.push('/monitoring')">
+          <el-button text type="primary" @click="router.push('/runs')">
             查看全部 <el-icon><ArrowRight /></el-icon>
           </el-button>
         </div>
       </template>
       <el-table :data="recentTasks" v-loading="tasksLoading" class="responsive-table">
-        <el-table-column prop="id" label="任务 ID" min-width="160" show-overflow-tooltip />
-        <el-table-column prop="name" label="任务名称" min-width="150" show-overflow-tooltip />
+        <el-table-column label="任务输入" min-width="220" show-overflow-tooltip>
+          <template #default="{ row }">
+            <router-link :to="{ name: 'SessionGraph', query: { task_id: row.task_id } }">
+              {{ row.user_input?.trim().split(/\r?\n\s*\r?\n/, 1)[0] || row.task_id }}
+            </router-link>
+          </template>
+        </el-table-column>
         <el-table-column prop="status" label="状态" min-width="100">
           <template #default="{ row }">
             <el-tag :type="getStatusType(row.status)">{{ getStatusText(row.status) }}</el-tag>
@@ -216,7 +221,7 @@ const loadData = async () => {
 
     // 加载最近任务
     tasksLoading.value = true
-    const taskRes = await monitoringApi.listTasks({ limit: 10 })
+    const taskRes = await monitoringApi.listTasks({ limit: 10, scope: 'session_roots' })
     recentTasks.value = taskRes.tasks || []
     stats.value.tasks = taskRes.total || 0
 

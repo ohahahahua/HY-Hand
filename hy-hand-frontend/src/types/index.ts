@@ -106,12 +106,14 @@ export interface ParsedMCPServer {
 }
 
 // 监控相关类型
+export type TaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'waiting_callback' | 'retrying' | 'cancelled' | 'timed_out' | 'outcome_unknown' | 'registered'
+
 export interface TaskExecution {
   id: string
   task_id: string
   session_id?: string
   user_input: string
-  status: 'pending' | 'running' | 'completed' | 'failed'
+  status: TaskStatus
   start_time: string
   end_time?: string
   duration?: number
@@ -119,6 +121,10 @@ export interface TaskExecution {
   error?: string
   result?: Record<string, any>
   created_at: string
+  managed?: boolean
+  current_callback_id?: string
+  wait_kind?: string
+  deadline_at?: string
   // 兼容旧字段
   name?: string
 }
@@ -163,6 +169,7 @@ export interface LLMCall {
 export interface Message {
   role: 'system' | 'user' | 'assistant'
   content: string
+  requested_tools?: { name: string; kind: 'a2a' | 'mcp' | 'tool' }[]
 }
 
 export interface ToolCall {
@@ -170,13 +177,13 @@ export interface ToolCall {
   task_id: string
   span_id: string
   parent_span_id?: string
-  tool_type: 'mcp' | 'a2a'
+  tool_type: 'mcp' | 'a2a' | 'callback'
   tool_name: string
   server_url?: string
   agent_id?: string
   input?: Record<string, any>
   output?: string
-  status: 'running' | 'completed' | 'failed'
+  status: TaskStatus | 'accepted'
   start_time: string
   end_time?: string
   duration?: number

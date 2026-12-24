@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/a2aproject/a2a-go/a2a"
@@ -32,6 +33,39 @@ type SkillConfig struct {
 	Name        string
 	Description string
 	Tags        []string
+}
+
+// SkillsFromCapabilities maps persisted Agent capabilities to discovery metadata.
+func SkillsFromCapabilities(raw any) []SkillConfig {
+	capabilities, _ := raw.([]any)
+	skills := make([]SkillConfig, 0, len(capabilities))
+	seen := make(map[string]bool, len(capabilities))
+	for _, item := range capabilities {
+		record, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := record["name"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		description, _ := record["description"].(string)
+		if strings.TrimSpace(description) == "" {
+			description = name
+		}
+		tags := []string{}
+		if values, ok := record["tags"].([]any); ok {
+			for _, value := range values {
+				if tag, ok := value.(string); ok && strings.TrimSpace(tag) != "" {
+					tags = append(tags, strings.TrimSpace(tag))
+				}
+			}
+		}
+		skills = append(skills, SkillConfig{ID: name, Name: name, Description: description, Tags: tags})
+	}
+	return skills
 }
 
 // HistoryMessage 多轮对话历史中的单条消息
@@ -347,9 +381,9 @@ func NewA2AClientFromCard(ctx context.Context, card *a2a.AgentCard, log logger.L
 
 // SendMessageResult A2A 发送消息的返回结果（包含 taskId 用于多轮）
 type SendMessageResult struct {
-	Text      string       // 响应文本
-	TaskID    a2a.TaskID   // Task ID（用于多轮对话续轮）
-	ContextID string       // Context ID（用于多轮对话续轮）
+	Text      string     // 响应文本
+	TaskID    a2a.TaskID // Task ID（用于多轮对话续轮）
+	ContextID string     // Context ID（用于多轮对话续轮）
 }
 
 // SendMessage 发送消息给远程 Agent（带重试，单轮兼容）

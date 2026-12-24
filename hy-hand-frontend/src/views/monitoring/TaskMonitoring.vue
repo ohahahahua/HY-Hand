@@ -2,6 +2,7 @@
   <div class="task-monitoring">
     <el-card class="toolbar-card">
       <div class="toolbar-row">
+        <router-link :to="{ name: 'SessionMonitoring' }">← 返回运行记录</router-link>
         <el-select
           v-model="filterStatus"
           placeholder="筛选状态"
@@ -253,8 +254,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated, h, defineComponent } from 'vue'
-import type { PropType } from 'vue'
+import { ref, computed, onMounted, onUnmounted, onActivated, onDeactivated, h, defineComponent, resolveComponent } from 'vue'
+import type { PropType, VNode } from 'vue'
 import { ElMessage, ElTag, ElButton, ElTooltip } from 'element-plus'
 import { Refresh, View } from '@element-plus/icons-vue'
 import dayjs from 'dayjs'
@@ -272,7 +273,7 @@ interface TraceNode {
   id: string
   spanId: string
   parentSpanId?: string
-  type: 'llm' | 'mcp' | 'a2a' | 'agent'
+  type: 'llm' | 'mcp' | 'a2a' | 'agent' | 'callback'
   name: string
   subtitle?: string
   status: string
@@ -306,6 +307,7 @@ const TYPE_COLORS: Record<string, string> = {
   llm: '#409EFF',
   mcp: '#E6A23C',
   a2a: '#67C23A',
+  callback: '#E6A23C',
   agent: '#909399'
 }
 
@@ -313,6 +315,7 @@ const TYPE_BG_COLORS: Record<string, string> = {
   llm: '#ecf5ff',
   mcp: '#fdf6ec',
   a2a: '#f0f9eb',
+  callback: '#fdf6ec',
   agent: '#f4f4f5'
 }
 
@@ -320,6 +323,7 @@ const TYPE_LABELS: Record<string, string> = {
   llm: 'LLM',
   mcp: 'MCP',
   a2a: 'A2A',
+  callback: '回调',
   agent: 'Agent'
 }
 
@@ -327,6 +331,7 @@ const TYPE_ICONS: Record<string, string> = {
   llm: '🧠',
   mcp: '🔌',
   a2a: '🔗',
+  callback: '⏳',
   agent: '🤖'
 }
 
@@ -334,7 +339,13 @@ const STATUS_CONFIG: Record<string, { type: string; text: string }> = {
   running: { type: 'warning', text: '运行中' },
   completed: { type: 'success', text: '完成' },
   failed: { type: 'danger', text: '失败' },
-  pending: { type: 'info', text: '等待' }
+  pending: { type: 'info', text: '待执行' },
+  waiting_callback: { type: 'warning', text: '等待回调' },
+  accepted: { type: 'info', text: '已受理' },
+  registered: { type: 'info', text: '已注册' },
+  timed_out: { type: 'danger', text: '已超时' },
+  cancelled: { type: 'info', text: '已取消' },
+  outcome_unknown: { type: 'warning', text: '待核实' }
 }
 
 // ==================== 递归追踪节点组件 ====================
@@ -356,6 +367,7 @@ const TraceNodeComponent = defineComponent({
   emits: ['viewDetail'],
   setup(props, { emit }) {
     const expanded = ref(true)
+    const childComponent = resolveComponent('TraceNodeComponent')
 
     const getOffsetMs = () => {
       if (!props.taskStartTime || !props.node.startTime) return null
@@ -478,10 +490,10 @@ const TraceNodeComponent = defineComponent({
         : null
 
       // === 子节点 ===
-      const childrenBlock = hasChildren && expanded.value
+      const childrenBlock: VNode | null = hasChildren && expanded.value
         ? h('div', { class: 'tn-children' },
             node.children.map((child, idx) =>
-              h(TraceNodeComponent, {
+              h(childComponent, {
                 key: child.id,
                 node: child,
                 depth: props.depth + 1,
@@ -608,7 +620,7 @@ function buildTraceTree(
   for (const t of tools) {
     allNodes.push({
       id: t.id, spanId: t.span_id, parentSpanId: t.parent_span_id,
-      type: t.tool_type === 'mcp' ? 'mcp' : 'a2a',
+      type: t.tool_type,
       name: t.tool_name,
       subtitle: t.tool_type === 'mcp' ? t.server_url : t.agent_id,
       status: t.status,
@@ -738,7 +750,7 @@ const handleTraceNodeDetail = (node: TraceNode) => {
     }
     if (node.thinkingProcess) { parts.push(`--- 思考过程 ---`); parts.push(node.thinkingProcess) }
     jsonDialogTitle.value = `LLM 调用 - ${node.name}`
-  } else if (node.type === 'mcp' || node.type === 'a2a') {
+  } else if (node.type === 'mcp' || node.type === 'a2a' || node.type === 'callback') {
     parts.push(`=== ${node.type === 'mcp' ? 'MCP 工具' : 'A2A Agent'} 调用详情 ===`)
     parts.push(`Name: ${node.name}`)
     if (node.serverUrl) parts.push(`Server URL: ${node.serverUrl}`)

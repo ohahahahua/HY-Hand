@@ -35,7 +35,7 @@ const routes: RouteRecordRaw[] = [
         path: 'registry',
         name: 'Registry',
         component: () => import('@/views/registry/RegistryMonitor.vue'),
-        meta: { title: 'Registry 监控', icon: 'Monitor' }
+        meta: { title: 'Registry 监控', hidden: true, activeMenu: '/runs' }
       },
       {
         path: 'llm',
@@ -53,19 +53,29 @@ const routes: RouteRecordRaw[] = [
         path: 'monitoring',
         name: 'Monitoring',
         component: () => import('@/views/monitoring/TaskMonitoring.vue'),
-        meta: { title: '任务监控', icon: 'View' }
+        meta: { title: '任务排障', hidden: true, activeMenu: '/runs' }
       },
       {
-        path: 'session-monitoring',
+        path: 'automation',
+        name: 'Automation',
+        component: () => import('@/views/automation/AutomationCenter.vue'),
+        meta: { title: '自动化', icon: 'Timer', adminOnly: true }
+      },
+      {
+        path: 'runs',
+        alias: '/session-monitoring',
         name: 'SessionMonitoring',
         component: () => import('@/views/monitoring/SessionMonitoring.vue'),
-        meta: { title: '会话监控', icon: 'Share' }
+        meta: { title: '运行记录', icon: 'View', activeMenu: '/runs' }
       },
       {
-        path: 'session-graph',
+        path: 'runs/detail',
+        alias: '/session-graph',
         name: 'SessionGraph',
         component: () => import('@/views/monitoring/SessionGraph.vue'),
-        meta: { title: '会话关系图', icon: 'Share' }
+        beforeEnter: to => [to.query.task_id, to.query.session_id].some(id => typeof id === 'string' && id !== '')
+          ? true : { name: 'SessionMonitoring' },
+        meta: { title: '会话与任务链', hidden: true, activeMenu: '/runs' }
       },
       {
         path: 'research',

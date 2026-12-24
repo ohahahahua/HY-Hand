@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -526,7 +527,7 @@ func (c *GeminiAgentClient) Chat(ctx context.Context, messages []llm.Message, op
 				if task.Error != nil {
 					errMsg = task.Error.Message
 				}
-				return nil, fmt.Errorf(errMsg)
+				return nil, errors.New(errMsg)
 			}
 		}
 	}

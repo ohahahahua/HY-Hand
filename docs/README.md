@@ -20,6 +20,9 @@ HY-Hand/
 
 - [需求文档](./requirements.md) - 项目需求和讨论要点
 - [项目结构规划](./project-structure.md) - 前后端项目结构规划
+- [异步任务执行与持久化回调机制设计](./decisions/011-async-task-callback-runtime.md) - Agent 挂起、回调恢复、任务状态、回溯图及审批机制
+- [异步任务与回调机制开发计划](./features/async-task-callback-development-plan.md) - 分阶段开发、代码改造位置和验收标准
+- [异步任务与回调机制测试方案](./features/async-task-callback-test-plan.md) - 测试数据、详细用例、故障注入、自动化及发布门槛
 
 ### 架构决策
 

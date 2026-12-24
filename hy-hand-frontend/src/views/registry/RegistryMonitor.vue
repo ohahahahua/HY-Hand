@@ -1,5 +1,6 @@
 <template>
   <div class="registry-monitor">
+    <p><router-link :to="{ name: 'SessionMonitoring' }">← 返回运行记录</router-link></p>
     <!-- 统计信息 -->
     <el-row :gutter="16" class="stats-row">
       <el-col :xs="12" :sm="12" :md="6">

@@ -76,8 +76,8 @@ func (c *QwenClient) ChatWithTools(ctx context.Context, messages []llm.Message, 
 			"temperature":   temperature,
 			"max_tokens":    maxTokens,
 			"result_format": "message",
+			"tools":         qwenTools,
 		},
-		"tools": qwenTools,
 	}
 
 	jsonData, err := json.Marshal(reqBody)

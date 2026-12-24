@@ -3,6 +3,11 @@ import type { Agent } from '@/types'
 
 // Agent API
 export const agentApi = {
+  knowledge(revision: string) {
+    return http.get<{ workflow: string; revision: string; sections: { title: string; source: string; text: string }[] }>(
+      `/builder/knowledge/${encodeURIComponent(revision)}`
+    )
+  },
   // 获取 Agent 列表
   list() {
     return http.get<Agent[]>('/agents')

@@ -17,6 +17,8 @@ import (
 	"github.com/hy-hand/backend/internal/mcp"
 	"github.com/hy-hand/backend/internal/monitoring"
 	"github.com/hy-hand/backend/internal/registry"
+	"github.com/hy-hand/backend/internal/scheduling"
+	"github.com/hy-hand/backend/internal/taskruntime"
 	"github.com/hy-hand/backend/internal/user"
 	"github.com/hy-hand/backend/pkg/logger"
 	"gorm.io/gorm"
@@ -46,6 +48,12 @@ func SetupRoutes(db *gorm.DB, cfg *config.Config) *gin.Engine {
 	mcpService := mcp.NewService(db)
 	monitoringService := monitoring.NewService(db)
 	registryService := registry.NewService(logger.NewLogger("info"))
+	scheduler := scheduling.New(db, monitoringService, registryService.GetTargetURL)
+	scheduler.Start(context.Background())
+	scheduleHandler := handlers.NewScheduleHandler(scheduler)
+	runtime := taskruntime.New(db)
+	go runtime.RunReaper(context.Background())
+	runtimeHandler := handlers.NewTaskRuntimeHandler(runtime, registryService.GetTargetURL)
 	userService := user.NewService(db, cfg.JWT)
 
 	// Registry URL (当前服务器地址，需要包含 /api 前缀)
@@ -88,6 +96,7 @@ func SetupRoutes(db *gorm.DB, cfg *config.Config) *gin.Engine {
 	deepResearchHandler := handlers.NewDeepResearchHandler(llmConfigService)
 	authHandler := handlers.NewAuthHandler(userService)
 	userHandler := handlers.NewUserHandler(userService)
+	skillTokenHandler := handlers.NewSkillTokenHandler(userService)
 
 	// JWT 认证中间件
 	jwtAuth := middleware.JWTAuth(userService)
@@ -97,6 +106,8 @@ func SetupRoutes(db *gorm.DB, cfg *config.Config) *gin.Engine {
 	api := r.Group("/api")
 	{
 		// ===== 公开端点（无需认证） =====
+		// External callback authorization is scoped to the individual waiting task.
+		api.POST("/callbacks/:callback_id/events", runtimeHandler.ExternalEvent)
 
 		// 认证接口
 		auth := api.Group("/auth")
@@ -142,16 +153,47 @@ func SetupRoutes(db *gorm.DB, cfg *config.Config) *gin.Engine {
 			}
 		}
 
+		// 启动配置包含模型凭证，仅允许本容器或管理员读取。
+		api.GET("/agents/:id/bootstrap", func(c *gin.Context) {
+			if agentService.ValidBootstrapToken(c.Param("id"), c.GetHeader("X-Agent-Bootstrap-Token")) {
+				agentHandler.GetAgentBootstrap(c)
+				c.Abort()
+				return
+			}
+		}, jwtAuth, adminOnly, agentHandler.GetAgentBootstrap)
+
 		// ===== 需要登录的端点 =====
 		authenticated := api.Group("", jwtAuth)
 		{
+			managedTasks := authenticated.Group("/tasks", adminOnly)
+			knowledge := handlers.NewKnowledgeHandler(db)
+			authenticated.POST("/builder/knowledge", adminOnly, knowledge.Store)
+			authenticated.GET("/builder/knowledge/:revision", adminOnly, knowledge.Get)
+			managedTasks.POST("", runtimeHandler.Submit)
+			managedTasks.GET("/:task_id", runtimeHandler.Get)
+			managedTasks.POST("/:task_id/cancel", runtimeHandler.Cancel)
+			managedCallbacks := authenticated.Group("/task-callbacks", adminOnly)
+			managedCallbacks.POST("/:callback_id/token", runtimeHandler.IssueToken)
+			managedCallbacks.POST("/:callback_id/events", runtimeHandler.AdminEvent)
+			approvals := authenticated.Group("/approvals", adminOnly)
+			approvals.GET("", runtimeHandler.ListApprovals)
+			approvals.POST("/:approval_id/decision", runtimeHandler.DecideApproval)
 			// 认证用户自身操作
 			authMe := authenticated.Group("/auth")
 			{
 				authMe.GET("/me", authHandler.GetMe)
 				authMe.PUT("/profile", authHandler.UpdateProfile)
 				authMe.PUT("/password", authHandler.ChangePassword)
+				authMe.GET("/skill-tokens", adminOnly, skillTokenHandler.List)
+				authMe.POST("/skill-tokens", adminOnly, skillTokenHandler.Create)
+				authMe.DELETE("/skill-tokens/:id", adminOnly, skillTokenHandler.Revoke)
 			}
+
+			authenticated.POST("/builder/agents/:agent_id/chat", adminOnly, func(c *gin.Context) {
+				c.Request.Header.Del("Authorization")
+				c.AddParam("path", "/api/chat")
+				gatewayHandler.Forward(c)
+			})
 
 			// Traefik 配置查询（只读）
 			traefik := authenticated.Group("/traefik")
@@ -166,7 +208,6 @@ func SetupRoutes(db *gorm.DB, cfg *config.Config) *gin.Engine {
 				agentsRead.GET("", agentHandler.ListAgents)
 				agentsRead.GET("/:id", agentHandler.GetAgent)
 				agentsRead.POST("/:id/test", agentHandler.TestChat)
-				agentsRead.GET("/:id/bootstrap", agentHandler.GetAgentBootstrap)
 				agentsRead.GET("/model-capabilities", agentHandler.GetModelCapabilities)
 				agentsRead.GET("/system-agent/status", agentHandler.GetSystemAgentStatus)
 			}
@@ -253,6 +294,7 @@ func SetupRoutes(db *gorm.DB, cfg *config.Config) *gin.Engine {
 				monitoringGroup.GET("/sessions/:session_id/graph", monitoringHandler.GetSessionGraph)
 				monitoringGroup.GET("/tasks", monitoringHandler.ListTasks)
 				monitoringGroup.GET("/tasks/:task_id", monitoringHandler.GetTask)
+				monitoringGroup.GET("/tasks/:task_id/graph", monitoringHandler.GetTaskGraph)
 				monitoringGroup.GET("/tasks/:task_id/agent-calls", monitoringHandler.GetAgentCalls)
 				monitoringGroup.GET("/tasks/:task_id/llm-calls", monitoringHandler.GetLLMCalls)
 				monitoringGroup.GET("/tasks/:task_id/tool-calls", monitoringHandler.GetToolCalls)
@@ -271,6 +313,13 @@ func SetupRoutes(db *gorm.DB, cfg *config.Config) *gin.Engine {
 			}
 
 			// ===== 管理员专用端点 =====
+			schedules := authenticated.Group("/schedules", adminOnly)
+			schedules.GET("", scheduleHandler.List)
+			schedules.POST("", scheduleHandler.Save)
+			schedules.PUT("/:id", scheduleHandler.Save)
+			schedules.PATCH("/:id", scheduleHandler.SetEnabled)
+			schedules.GET("/:id/runs", scheduleHandler.Runs)
+
 			adminGroup := authenticated.Group("/users", adminOnly)
 			{
 				adminGroup.GET("", userHandler.ListUsers)

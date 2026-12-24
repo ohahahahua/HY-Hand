@@ -27,18 +27,37 @@ export interface Session {
   created_at: string
   updated_at: string
   closed_at: string | null
+  activity?: SessionActivity
+}
+
+export interface SessionActivity {
+  status: string
+  running: number
+  waiting_callback: number
+  pending: number
+  outcome_unknown: number
 }
 
 export interface SessionSummary {
   session_id: string
   task_count: number
+  total_task_count?: number
+  agent_id?: string
+  agent_name?: string
+  last_task_id?: string
+  managed?: boolean
+  schedule_id?: string
+  schedule_name?: string
   start_time: string
   last_time: string
   last_status: string
+  last_input?: string
+  last_result?: string
   used_tokens?: number
   max_context_tokens?: number
   token_percent?: number
   token_estimated?: boolean
+  activity?: SessionActivity
 }
 
 export interface SessionListResponse {
@@ -51,13 +70,13 @@ export interface SessionListResponse {
 export interface SessionGraphNode {
   id: string
   label: string
-  type: 'agent' | 'mcp'
+  type: 'agent' | 'mcp' | 'callback'
 }
 
 export interface SessionGraphEdge {
   source: string
   target: string
-  type: 'a2a' | 'mcp'
+  type: 'a2a' | 'mcp' | 'callback'
   count: number
 }
 
@@ -66,6 +85,10 @@ export interface SessionGraphResponse {
   tasks: TaskExecution[]
   nodes: SessionGraphNode[]
   edges: SessionGraphEdge[]
+  activity?: SessionActivity
+  calls_by_task?: Record<string, ToolCall[]>
+  attempts?: import('./taskRuntime').TaskAttempt[]
+  attempts_by_task?: Record<string, import('./taskRuntime').TaskAttempt[]>
 }
 
 // Monitoring API
@@ -101,12 +124,12 @@ export const monitoringApi = {
   },
 
   // 获取任务列表
-  listTasks(params?: { status?: string; session_id?: string; limit?: number; offset?: number }) {
+  listTasks(params?: { status?: string; session_id?: string; limit?: number; offset?: number; scope?: 'session_roots' }) {
     return http.get<TaskListResponse>('/monitoring/tasks', { params })
   },
 
   // 获取会话列表
-  listSessions(params?: { limit?: number; offset?: number }) {
+  listSessions(params?: { limit?: number; offset?: number; scope?: 'entry'; q?: string }) {
     return http.get<SessionListResponse>('/monitoring/sessions', { params })
   },
 
@@ -118,6 +141,10 @@ export const monitoringApi = {
   // 获取任务详情
   getTask(taskId: string) {
     return http.get<TaskExecution>(`/monitoring/tasks/${taskId}`)
+  },
+
+  getTaskGraph(taskId: string) {
+    return http.get<SessionGraphResponse>(`/monitoring/tasks/${taskId}/graph`)
   },
 
   // 获取任务的 Agent 调用

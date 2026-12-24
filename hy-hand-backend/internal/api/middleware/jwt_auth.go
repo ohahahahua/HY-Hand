@@ -40,6 +40,10 @@ func JWTAuth(userService *user.Service) gin.HandlerFunc {
 		}
 
 		tokenStr := parts[1]
+		if strings.HasPrefix(tokenStr, user.SkillTokenPrefix) {
+			authenticateSkill(c, userService, tokenStr)
+			return
+		}
 		claims, err := userService.ParseToken(tokenStr)
 		if err != nil {
 			c.JSON(http.StatusUnauthorized, gin.H{

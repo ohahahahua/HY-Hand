@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +25,7 @@ import (
 	"github.com/hy-hand/backend/internal/llm/capabilities"
 	"github.com/hy-hand/backend/internal/mcp"
 	"github.com/hy-hand/backend/internal/monitoring"
+	"github.com/hy-hand/backend/internal/taskruntime"
 	"github.com/hy-hand/backend/pkg/logger"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -44,12 +48,12 @@ type AgentBootstrapConfig struct {
 
 // MCPServerBootstrap MCP Server 启动信息
 type MCPServerBootstrap struct {
-	ID              string             `json:"id"`
-	Name            string             `json:"name"`
-	URL             string             `json:"url"`
-	Tools           []MCPToolBootstrap `json:"tools"`
-	ToolPolicies    *MCPToolPolicies   `json:"tool_policies,omitempty"`
-	UseRenderTools  bool               `json:"use_render_tools,omitempty"`
+	ID             string             `json:"id"`
+	Name           string             `json:"name"`
+	URL            string             `json:"url"`
+	Tools          []MCPToolBootstrap `json:"tools"`
+	ToolPolicies   *MCPToolPolicies   `json:"tool_policies,omitempty"`
+	UseRenderTools bool               `json:"use_render_tools,omitempty"`
 }
 
 // MCPToolPolicies 工具白名单（与配置的 llm_tools/render_tools 对应）
@@ -113,6 +117,7 @@ func main() {
 
 	// 连接数据库（用于监控数据持久化）
 	var monitoringService *monitoring.Service
+	var runtimeService *taskruntime.Service
 	if dbHost := os.Getenv("DB_HOST"); dbHost != "" {
 		dbPort := os.Getenv("DB_PORT")
 		if dbPort == "" {
@@ -137,7 +142,15 @@ func main() {
 		if dbErr != nil {
 			log.Warn("Failed to connect database for monitoring (non-fatal): %v", dbErr)
 		} else {
+			if pool, err := db.DB(); err == nil {
+				pool.SetMaxOpenConns(4)
+				pool.SetMaxIdleConns(1)
+				pool.SetConnMaxIdleTime(time.Minute)
+			}
 			monitoringService = monitoring.NewService(db)
+			if db.Migrator().HasTable(&models.ExecutionJob{}) && db.Migrator().HasColumn(&models.TaskExecution{}, "managed") {
+				runtimeService = taskruntime.New(db)
+			}
 			log.Info("Monitoring service initialized (DB: %s@%s:%s/%s)", dbUser, dbHost, dbPort, dbName)
 		}
 	} else {
@@ -175,6 +188,8 @@ func main() {
 		}
 	}
 	handler := NewAgentMessageHandler(agentID, config.Name, llmClient, llmConfigInfo, config.Config, apiBaseURL, log, config.MCPServers, monitoringService, dashScopeAPIKey, dashScopeModel)
+	toolClient, _ := llmClient.(llm.ToolCapableClient)
+	asyncCapable := runtimeService != nil && !strings.HasPrefix(agentID, "system-") && toolClient != nil && toolClient.SupportsTools()
 
 	// 创建 A2A 适配器
 	executor := a2apkg.NewAgentExecutorAdapter(handler, log)
@@ -199,6 +214,7 @@ func main() {
 		Description:       config.Description,
 		Version:           "1.0.0",
 		URL:               agentURL,
+		Skills:            a2apkg.SkillsFromCapabilities(config.Config["capabilities"]),
 		PushNotifications: pushNotifications,
 	}
 
@@ -217,9 +233,10 @@ func main() {
 	// 健康检查
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{
-			"status": "healthy",
-			"agent":  agentID,
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":      "healthy",
+			"agent":       agentID,
+			"async_tasks": asyncCapable,
 		})
 	})
 
@@ -240,7 +257,7 @@ func main() {
 			Message   string `json:"message"`
 			SessionID string `json:"session_id"`
 			Stream    *bool  `json:"stream"` // 默认 true
-			History []struct {
+			History   []struct {
 				Role    string `json:"role"`
 				Content string `json:"content"`
 			} `json:"history"` // 多轮对话历史
@@ -267,6 +284,17 @@ func main() {
 			return
 		}
 		req.SessionID = resolvedSessionID
+		if runtimeService != nil {
+			busy, busyErr := runtimeService.SessionBusy(req.SessionID)
+			if busyErr != nil {
+				http.Error(w, "无法检查会话任务状态", http.StatusServiceUnavailable)
+				return
+			}
+			if busy {
+				http.Error(w, "会话已有未完成的异步任务，请等待或取消后继续", http.StatusConflict)
+				return
+			}
+		}
 		w.Header().Set("X-Session-ID", req.SessionID)
 		if createdSession {
 			log.Info("/api/chat: Auto-created session %s for first-turn chat", req.SessionID)
@@ -342,7 +370,7 @@ func main() {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"session_id": req.SessionID,
-				"response": msg,
+				"response":   msg,
 				"steps": []chat.Step{
 					{
 						Type:    "missing_params",
@@ -454,6 +482,23 @@ func main() {
 	// 启动心跳
 	ctx, cancel := context.WithCancel(context.Background())
 	go heartbeatLoop(ctx, apiBaseURL, agentID, log)
+	if asyncCapable {
+		configBytes, digestErr := json.Marshal(struct {
+			Config map[string]interface{}
+			LLM    *llm.ClientConfig
+			MCP    []MCPServerBootstrap
+		}{config.Config, config.LLMConfig, config.MCPServers})
+		if digestErr != nil {
+			log.Error("无法初始化异步执行配置摘要: %v", digestErr)
+		} else {
+			digest := sha256.Sum256(configBytes)
+			limit := int64(8)
+			if value, parseErr := strconv.ParseInt(os.Getenv("HY_HAND_ASYNC_MAX_CONCURRENT"), 10, 64); parseErr == nil && value > 0 {
+				limit = value
+			}
+			go runtimeService.RunWorker(ctx, agentID, limit, handler.managedRunner(runtimeService, hex.EncodeToString(digest[:])))
+		}
+	}
 
 	// 启动服务器
 	go func() {
@@ -620,7 +665,12 @@ func fetchAgentConfig(apiBaseURL, agentID string, log logger.Logger) (*AgentBoot
 	// 重试机制
 	var lastErr error
 	for i := 0; i < 10; i++ {
-		resp, err := http.Get(url)
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("X-Agent-Bootstrap-Token", os.Getenv("AGENT_BOOTSTRAP_TOKEN"))
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			lastErr = err
 			log.Warn("Failed to fetch config (attempt %d): %v", i+1, err)
@@ -776,18 +826,18 @@ func (r *jsonReaderImpl) Read(p []byte) (n int, err error) {
 
 // AgentMessageHandler 业务消息处理器
 type AgentMessageHandler struct {
-	agentID           string
-	agentName         string
-	llmClient         llm.Client
-	llmConfigInfo     *chat.LLMConfigInfo // LLM 配置摘要（用于日志打印）
-	config            map[string]interface{}
-	apiBaseURL        string
-	logger            logger.Logger
-	callableAgents    []chat.CallableAgent
-	mcpClients        map[string]*mcp.MCPClient // serverURL -> initialized MCP client
+	agentID                   string
+	agentName                 string
+	llmClient                 llm.Client
+	llmConfigInfo             *chat.LLMConfigInfo // LLM 配置摘要（用于日志打印）
+	config                    map[string]interface{}
+	apiBaseURL                string
+	logger                    logger.Logger
+	callableAgents            []chat.CallableAgent
+	mcpClients                map[string]*mcp.MCPClient // serverURL -> initialized MCP client
 	mcpTools                  []chat.MCPToolRef         // 所有可用的 MCP 工具
 	monitoringService         *monitoring.Service       // 可选：监控服务（用于持久化调用链）
-	fetchMediaDashScopeAPIKey string                   // DashScope 大文件上传用
+	fetchMediaDashScopeAPIKey string                    // DashScope 大文件上传用
 	fetchMediaDashScopeModel  string
 }
 
@@ -970,24 +1020,24 @@ func (h *AgentMessageHandler) BuildChatConfigWithSystemPrompt(history []llm.Mess
 	}
 
 	cfg := &chat.ChatConfig{
-		LLMClient:           h.llmClient,
-		LLMConfigInfo:       h.llmConfigInfo,
-		SystemPrompt:        systemPrompt,
-		History:             history,
-		CallableAgents:      h.callableAgents,
-		PromptParams:        chat.ParsePromptParamsFromConfig(h.config),
-		CallAgentFn:         h.callAgent,
-		Logger:              h.logger,
-		MaxIterations:       maxIterations,
-		MonitoringService:   h.monitoringService,
-		AgentID:             h.agentID,
-		EnableThinking:      enableThinking,
-		VisionSupported:            visionSupported,
-		FetchMediaProxyURL:         fetchMediaProxyURL,
-		FetchMediaDashScopeAPIKey:  h.fetchMediaDashScopeAPIKey,
-		FetchMediaDashScopeModel:   h.fetchMediaDashScopeModel,
-		MaxContextTokens:           maxContextTokens,
-		KeepRecentMessages:         keepRecentMessages,
+		LLMClient:                 h.llmClient,
+		LLMConfigInfo:             h.llmConfigInfo,
+		SystemPrompt:              systemPrompt,
+		History:                   history,
+		CallableAgents:            h.callableAgents,
+		PromptParams:              chat.ParsePromptParamsFromConfig(h.config),
+		CallAgentFn:               h.callAgent,
+		Logger:                    h.logger,
+		MaxIterations:             maxIterations,
+		MonitoringService:         h.monitoringService,
+		AgentID:                   h.agentID,
+		EnableThinking:            enableThinking,
+		VisionSupported:           visionSupported,
+		FetchMediaProxyURL:        fetchMediaProxyURL,
+		FetchMediaDashScopeAPIKey: h.fetchMediaDashScopeAPIKey,
+		FetchMediaDashScopeModel:  h.fetchMediaDashScopeModel,
+		MaxContextTokens:          maxContextTokens,
+		KeepRecentMessages:        keepRecentMessages,
 	}
 
 	// 注入 MCP 工具（如果有绑定的 MCP Server）

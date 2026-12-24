@@ -356,7 +356,7 @@ const formatDuration = (seconds: number) => {
 
 // 获取状态类型
 const getStatusType = (status: string) => {
-  const types: Record<string, string> = {
+  const types: Record<string, 'info' | 'warning' | 'success' | 'danger'> = {
     pending: 'info',
     in_progress: 'warning',
     completed: 'success',

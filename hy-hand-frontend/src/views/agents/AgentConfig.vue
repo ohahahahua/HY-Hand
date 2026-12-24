@@ -551,7 +551,7 @@
               placeholder="输入消息进行测试...（Enter 发送，Shift+Enter 换行）"
               :disabled="chatLoading"
               class="chat-input-textarea"
-              @keydown.enter="(e: KeyboardEvent) => { if (!e.shiftKey) { e.preventDefault(); sendMessage(); } }"
+              @keydown.enter="handleChatEnter"
             />
             <div class="chat-input-actions">
               <el-upload
@@ -808,13 +808,13 @@
             <div class="tool-policy-item-actions">
               <el-checkbox
                 :model-value="isToolPolicyChecked(server.id, tool.name, 'render')"
-                @change="(checked: boolean) => toggleToolPolicy(server.id, tool.name, 'render', checked)"
+                @change="checked => toggleToolPolicy(server.id, tool.name, 'render', checked === true)"
               >
                 渲染
               </el-checkbox>
               <el-checkbox
                 :model-value="isToolPolicyChecked(server.id, tool.name, 'llm')"
-                @change="(checked: boolean) => toggleToolPolicy(server.id, tool.name, 'llm', checked)"
+                @change="checked => toggleToolPolicy(server.id, tool.name, 'llm', checked === true)"
               >
                 LLM
               </el-checkbox>
@@ -1764,8 +1764,14 @@ const handleSystemPromptKeyup = (e: KeyboardEvent) => {
   }
 }
 
-const handleSystemPromptKeydown = (e: KeyboardEvent) => {
-  if (e.key !== 'Backspace') return
+const handleChatEnter = (event: Event) => {
+  if (!(event instanceof KeyboardEvent) || event.shiftKey) return
+  event.preventDefault()
+  sendMessage()
+}
+
+const handleSystemPromptKeydown = (e: Event) => {
+  if (!(e instanceof KeyboardEvent) || e.key !== 'Backspace') return
 
   const textarea = getSystemPromptTextarea()
   if (!textarea) return
@@ -2410,7 +2416,7 @@ const handlePublish = async () => {
     const updatedAgent = await agentApi.start(agentId) as any
     ElMessage.success('Agent 已上线')
     // 使用返回的数据立即更新状态
-    if (updatedAgent?.status) {
+    if (agent.value && updatedAgent?.status) {
       agent.value.status = updatedAgent.status
     }
   } catch (error) {
@@ -2430,7 +2436,7 @@ const handleOffline = async () => {
     const updatedAgent = await agentApi.stop(agentId) as any
     ElMessage.success('Agent 已下线')
     // 使用返回的数据立即更新状态
-    if (updatedAgent?.status) {
+    if (agent.value && updatedAgent?.status) {
       agent.value.status = updatedAgent.status
     }
   } catch (error) {
@@ -2488,7 +2494,8 @@ const getCallableAgentMode = (agentId: string): CallableMode => {
   return a.poll !== false ? 'poll' : 'fire'
 }
 
-const setCallableAgentMode = (agentId: string, mode: CallableMode) => {
+const setCallableAgentMode = (agentId: string, mode: string) => {
+  if (mode !== 'block' && mode !== 'poll' && mode !== 'fire') return
   const a = callableAgents.value.find(x => x.id === agentId)
   if (!a) return
   if (mode === 'block') {

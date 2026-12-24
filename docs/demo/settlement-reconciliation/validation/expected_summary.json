@@ -1,0 +1,26 @@
+{
+  "as_of": "2026-12-03",
+  "rows": {
+    "orders.csv": 3600,
+    "refunds.csv": 360,
+    "settlements.csv": 3601,
+    "payouts.csv": 90,
+    "bank_credits.csv": 86
+  },
+  "exception_count": 11,
+  "blocked_batches": [
+    "EU-DEMO-B06",
+    "UK-DEMO-B08",
+    "US-DEMO-B04",
+    "US-DEMO-B10"
+  ],
+  "not_yet_due_batches": [
+    "EU-DEMO-B29",
+    "EU-DEMO-B30",
+    "UK-DEMO-B29",
+    "UK-DEMO-B30",
+    "US-DEMO-B29",
+    "US-DEMO-B30"
+  ],
+  "matched_split_batch": "UK-DEMO-B24"
+}

@@ -2,12 +2,14 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hy-hand/backend/internal/monitoring"
+	"gorm.io/gorm"
 )
 
 // MonitoringHandler 监控处理器
@@ -56,6 +58,9 @@ func (h *MonitoringHandler) GetSession(c *gin.Context) {
 	}
 	if stats, err := h.monitoringService.GetSessionTokenStats(sessionID); err == nil {
 		resp["token_stats"] = stats
+	}
+	if activity, err := h.monitoringService.GetSessionActivity(sessionID); err == nil {
+		resp["activity"] = activity
 	}
 	c.JSON(http.StatusOK, resp)
 }
@@ -153,7 +158,7 @@ func (h *MonitoringHandler) ListTasks(c *gin.Context) {
 	status := c.Query("status")
 	sessionID := c.Query("session_id")
 
-	tasks, total, err := h.monitoringService.ListTaskExecutions(limit, offset, status, sessionID)
+	tasks, total, err := h.monitoringService.ListTaskExecutions(limit, offset, status, sessionID, c.Query("scope") == "session_roots")
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -167,12 +172,25 @@ func (h *MonitoringHandler) ListTasks(c *gin.Context) {
 	})
 }
 
+func (h *MonitoringHandler) GetTaskGraph(c *gin.Context) {
+	graph, err := h.monitoringService.GetTaskGraph(c.Param("task_id"))
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Task not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load task graph"})
+		return
+	}
+	c.JSON(http.StatusOK, graph)
+}
+
 // ListSessions 列出会话摘要
 func (h *MonitoringHandler) ListSessions(c *gin.Context) {
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "20"))
 	offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
 
-	sessions, total, err := h.monitoringService.ListSessions(limit, offset)
+	sessions, total, err := h.monitoringService.ListSessions(limit, offset, c.Query("scope") == "entry", c.Query("q"))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

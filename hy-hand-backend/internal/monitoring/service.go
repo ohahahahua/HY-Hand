@@ -2,6 +2,7 @@ package monitoring
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -18,15 +19,92 @@ type Service struct {
 
 // SessionSummary 会话级任务摘要
 type SessionSummary struct {
-	SessionID        string    `json:"session_id"`
-	TaskCount        int64     `json:"task_count"`
-	StartTime        time.Time `json:"start_time"`
-	LastTime         time.Time `json:"last_time"`
-	LastStatus       string    `json:"last_status"`
-	UsedTokens       int     `json:"used_tokens"`        // 该会话 LLM 调用 total_tokens 之和
-	MaxContextTokens int     `json:"max_context_tokens"` // Agent 配置阈值，默认 32000
-	TokenPercent     float64 `json:"token_percent"`     // used/max*100
-	TokenEstimated   bool    `json:"token_estimated"`    // true 时 used 来自 messages 估算（llm_calls 无记录）
+	SessionID        string          `json:"session_id"`
+	TaskCount        int64           `json:"task_count"`
+	TotalTaskCount   int64           `json:"total_task_count"`
+	AgentID          string          `json:"agent_id"`
+	AgentName        string          `json:"agent_name"`
+	LastTaskID       string          `json:"last_task_id"`
+	Managed          bool            `json:"managed"`
+	ScheduleID       string          `json:"schedule_id,omitempty"`
+	ScheduleName     string          `json:"schedule_name,omitempty"`
+	StartTime        time.Time       `json:"start_time"`
+	LastTime         time.Time       `json:"last_time"`
+	LastStatus       string          `json:"last_status"`
+	LastInput        string          `json:"last_input"`
+	LastResult       string          `json:"last_result"`
+	UsedTokens       int             `json:"used_tokens"`        // 该会话 LLM 调用 total_tokens 之和
+	MaxContextTokens int             `json:"max_context_tokens"` // Agent 配置阈值，默认 32000
+	TokenPercent     float64         `json:"token_percent"`      // used/max*100
+	TokenEstimated   bool            `json:"token_estimated"`    // true 时 used 来自 messages 估算（llm_calls 无记录）
+	Activity         SessionActivity `json:"activity"`
+}
+
+type SessionActivity struct {
+	Status  string `json:"status"`
+	Running int64  `json:"running"`
+	Waiting int64  `json:"waiting_callback"`
+	Pending int64  `json:"pending"`
+	Unknown int64  `json:"outcome_unknown"`
+}
+
+func (a *SessionActivity) add(status string, count int64) {
+	switch status {
+	case "running":
+		a.Running += count
+	case "waiting_callback":
+		a.Waiting += count
+	case "pending", "retrying":
+		a.Pending += count
+	case "outcome_unknown":
+		a.Unknown += count
+	}
+}
+
+func (a *SessionActivity) summarize() {
+	switch {
+	case a.Unknown > 0:
+		a.Status = "outcome_unknown"
+	case a.Running > 0:
+		a.Status = "running"
+	case a.Waiting > 0:
+		a.Status = "waiting_callback"
+	case a.Pending > 0:
+		a.Status = "pending"
+	default:
+		a.Status = "idle"
+	}
+}
+
+func (s *Service) sessionActivities(ids []string) (map[string]SessionActivity, error) {
+	activities := make(map[string]SessionActivity, len(ids))
+	if len(ids) == 0 {
+		return activities, nil
+	}
+	var rows []struct {
+		SessionID string
+		Status    string
+		Count     int64
+	}
+	if err := s.db.Model(&models.TaskExecution{}).Select("session_id, status, count(*) as count").Where("session_id IN ? AND status IN ?", ids, []string{"running", "waiting_callback", "pending", "retrying", "outcome_unknown"}).Group("session_id, status").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		a := activities[row.SessionID]
+		a.add(row.Status, row.Count)
+		activities[row.SessionID] = a
+	}
+	for _, id := range ids {
+		a := activities[id]
+		a.summarize()
+		activities[id] = a
+	}
+	return activities, nil
+}
+
+func (s *Service) GetSessionActivity(id string) (SessionActivity, error) {
+	activities, err := s.sessionActivities([]string{id})
+	return activities[id], err
 }
 
 // SessionGraphNode 会话图节点
@@ -46,10 +124,31 @@ type SessionGraphEdge struct {
 
 // SessionGraph 会话调用关系图
 type SessionGraph struct {
-	SessionID string                 `json:"session_id"`
-	Tasks     []models.TaskExecution `json:"tasks"`
-	Nodes     []SessionGraphNode     `json:"nodes"`
-	Edges     []SessionGraphEdge     `json:"edges"`
+	CallsByTask    map[string][]models.ToolCall    `json:"calls_by_task,omitempty"`
+	Attempts       []models.TaskAttempt            `json:"attempts,omitempty"`
+	AttemptsByTask map[string][]models.TaskAttempt `json:"attempts_by_task,omitempty"`
+	SessionID      string                          `json:"session_id"`
+	Tasks          []models.TaskExecution          `json:"tasks"`
+	Nodes          []SessionGraphNode              `json:"nodes"`
+	Edges          []SessionGraphEdge              `json:"edges"`
+	Activity       SessionActivity                 `json:"activity"`
+}
+
+// DelegatedSession resolves only a live delegation to the receiving Agent.
+// Never take a session ID directly from caller-supplied metadata.
+func (s *Service) DelegatedSession(span, receiver string) string {
+	if _, err := uuid.Parse(span); err != nil || receiver == "" {
+		return ""
+	}
+	var parent models.TaskExecution
+	err := s.db.Model(&models.TaskExecution{}).Select("task_executions.session_id").
+		Joins("JOIN tool_calls AS tc ON tc.task_id = task_executions.task_id").
+		Where("tc.span_id = ? AND tc.agent_id = ? AND tc.tool_type = ? AND tc.status = ?", span, receiver, "a2a", "running").
+		Take(&parent).Error
+	if err != nil {
+		return ""
+	}
+	return parent.SessionID
 }
 
 // NewService 创建监控服务
@@ -227,7 +326,7 @@ func (s *Service) CloseSession(sessionID string) error {
 }
 
 // StartTask 开始任务
-func (s *Service) StartTask(userInput, sessionID string) (*models.TaskExecution, error) {
+func (s *Service) StartTask(userInput, sessionID string, trace *TraceContext, agentID string) (*models.TaskExecution, error) {
 	task := &models.TaskExecution{
 		ID:         uuid.New().String(),
 		TaskID:     uuid.New().String(),
@@ -236,6 +335,9 @@ func (s *Service) StartTask(userInput, sessionID string) (*models.TaskExecution,
 		Status:     "running",
 		StartTime:  time.Now(),
 		RootSpanID: uuid.New().String(),
+		Result: models.JSONB{
+			"trace_id": trace.TraceID, "agent_id": agentID, "parent_span_id": trace.ParentSpanID,
+		},
 	}
 
 	if err := s.db.Create(task).Error; err != nil {
@@ -471,7 +573,7 @@ func (s *Service) GetTaskExecution(taskID string) (*models.TaskExecution, error)
 }
 
 // ListTaskExecutions 列出任务执行记录
-func (s *Service) ListTaskExecutions(limit, offset int, status, sessionID string) ([]models.TaskExecution, int64, error) {
+func (s *Service) ListTaskExecutions(limit, offset int, status, sessionID string, sessionRootsOnly bool) ([]models.TaskExecution, int64, error) {
 	var tasks []models.TaskExecution
 	var total int64
 	query := s.db.Model(&models.TaskExecution{})
@@ -482,12 +584,15 @@ func (s *Service) ListTaskExecutions(limit, offset int, status, sessionID string
 	if sessionID != "" {
 		query = query.Where("session_id = ?", sessionID)
 	}
+	if sessionRootsOnly {
+		query = query.Where("session_id <> '' AND COALESCE(result->>'parent_span_id', '') = ''")
+	}
 
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
-	if err := query.Order("start_time DESC").Limit(limit).Offset(offset).Find(&tasks).Error; err != nil {
+	if err := query.Order("start_time DESC, task_id DESC").Limit(limit).Offset(offset).Find(&tasks).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -495,27 +600,59 @@ func (s *Service) ListTaskExecutions(limit, offset int, status, sessionID string
 }
 
 // ListSessions 列出会话摘要
-func (s *Service) ListSessions(limit, offset int) ([]SessionSummary, int64, error) {
+func (s *Service) ListSessions(limit, offset int, entryOnly bool, keyword string) ([]SessionSummary, int64, error) {
+	var sessions []SessionSummary
+	var total int64
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		sessions, total, err = NewService(tx).listSessions(limit, offset, entryOnly, keyword)
+		return err
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	return sessions, total, err
+}
+
+func (s *Service) listSessions(limit, offset int, entryOnly bool, keyword string) ([]SessionSummary, int64, error) {
 	var sessions []SessionSummary
 	var total int64
 
 	base := s.db.Model(&models.TaskExecution{}).Where("session_id <> ''")
+	if entryOnly {
+		base = base.Where("COALESCE(result->>'parent_span_id', '') = ''")
+	}
+	// Match the session without reducing its round or task counts.
+	const search = `(? = '' OR EXISTS (
+		SELECT 1 FROM task_executions root
+		LEFT JOIN sessions sess ON sess.id = root.session_id
+		LEFT JOIN agents ag ON ag.id = COALESCE(NULLIF(root.result->>'agent_id', ''), sess.agent_id)
+		LEFT JOIN agent_schedules sch ON sch.id = sess.metadata->>'schedule_id'
+		WHERE root.session_id = task_executions.session_id
+		AND COALESCE(root.result->>'parent_span_id', '') = ''
+		AND STRPOS(LOWER(CONCAT_WS(' ', root.session_id, root.task_id, root.user_input, ag.name, sess.agent_id, root.result->>'agent_id', sch.name)), LOWER(?)) > 0
+	))`
+	base = base.Where(search, keyword, keyword)
 	if err := base.Distinct("session_id").Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
 	rows, err := s.db.Raw(`
-		SELECT te.session_id,
-			   COUNT(*) AS task_count,
-			   MIN(te.start_time) AS start_time,
-			   MAX(te.start_time) AS last_time,
-			   COALESCE((
-			       SELECT te2.status
-			       FROM task_executions te2
-			       WHERE te2.session_id = te.session_id
-			       ORDER BY te2.start_time DESC
-			       LIMIT 1
-			   ), '') AS last_status,
+		WITH page AS (
+		    SELECT session_id, COUNT(*) AS task_count, MIN(start_time) AS start_time,
+		           MAX(start_time) AS last_time
+		    FROM task_executions
+		    WHERE session_id <> '' AND (NOT ? OR COALESCE(result->>'parent_span_id', '') = '') AND `+search+`
+		    GROUP BY session_id
+		    ORDER BY last_time DESC, session_id
+		    LIMIT ? OFFSET ?
+		)
+		SELECT te.session_id, te.task_count, te.start_time, te.last_time,
+		       (SELECT COUNT(*) FROM task_executions all_tasks WHERE all_tasks.session_id = te.session_id),
+		       COALESCE(NULLIF(latest.result->>'agent_id', ''), NULLIF(ss.agent_id, ''), historical.agent_id, '') AS agent_id,
+		       COALESCE(NULLIF(historical.agent_name, ''), NULLIF(a.name, ''), '') AS agent_name,
+		       COALESCE(latest.task_id, ''), COALESCE(latest.managed, false),
+		       COALESCE(ss.metadata->>'schedule_id', ''), COALESCE(schedule.name, ''),
+			   COALESCE(latest.status, '') AS last_status,
+			   COALESCE(LEFT(latest.user_input, 500), '') AS last_input,
+			   COALESCE(LEFT(latest.result->>'response', 200), '') AS last_result,
 			   COALESCE((
 			       SELECT SUM(lc.total_tokens)
 			       FROM task_executions te2
@@ -529,11 +666,23 @@ func (s *Service) ListSessions(limit, offset int) ([]SessionSummary, int64, erro
 			       WHERE ss.id = te.session_id
 			       LIMIT 1
 			   ), 0), 32000) AS max_context_tokens
-		FROM task_executions te
-		WHERE te.session_id <> ''
-		GROUP BY te.session_id
-		ORDER BY last_time DESC
-		LIMIT ? OFFSET ?`, limit, offset).Rows()
+		FROM page te
+		LEFT JOIN LATERAL (
+		    SELECT task_id, root_span_id, managed, status, user_input, result
+		    FROM task_executions
+		    WHERE session_id = te.session_id AND COALESCE(result->>'parent_span_id', '') = ''
+		    ORDER BY start_time DESC, task_id DESC
+		    LIMIT 1
+		) latest ON TRUE
+		LEFT JOIN sessions ss ON ss.id = te.session_id
+		LEFT JOIN LATERAL (
+		    SELECT agent_id, agent_name FROM agent_calls
+		    WHERE task_id = latest.task_id AND (span_id = latest.root_span_id OR parent_span_id IS NULL OR parent_span_id = '')
+		    ORDER BY (span_id = latest.root_span_id) DESC, start_time ASC, id ASC LIMIT 1
+		) historical ON TRUE
+		LEFT JOIN agents a ON a.id = COALESCE(NULLIF(latest.result->>'agent_id', ''), NULLIF(ss.agent_id, ''), historical.agent_id)
+		LEFT JOIN agent_schedules schedule ON schedule.id = ss.metadata->>'schedule_id'
+		ORDER BY te.last_time DESC, te.session_id`, entryOnly, keyword, keyword, limit, offset).Rows()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -541,13 +690,30 @@ func (s *Service) ListSessions(limit, offset int) ([]SessionSummary, int64, erro
 
 	for rows.Next() {
 		var item SessionSummary
-		if err := rows.Scan(&item.SessionID, &item.TaskCount, &item.StartTime, &item.LastTime, &item.LastStatus, &item.UsedTokens, &item.MaxContextTokens); err != nil {
+		if err := rows.Scan(&item.SessionID, &item.TaskCount, &item.StartTime, &item.LastTime,
+			&item.TotalTaskCount, &item.AgentID, &item.AgentName, &item.LastTaskID, &item.Managed, &item.ScheduleID, &item.ScheduleName, &item.LastStatus,
+			&item.LastInput, &item.LastResult, &item.UsedTokens, &item.MaxContextTokens); err != nil {
 			return nil, 0, err
 		}
 		if item.MaxContextTokens > 0 {
 			item.TokenPercent = float64(item.UsedTokens) / float64(item.MaxContextTokens) * 100
 		}
 		sessions = append(sessions, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	rows.Close()
+	ids := make([]string, 0, len(sessions))
+	for _, session := range sessions {
+		ids = append(ids, session.SessionID)
+	}
+	activities, err := s.sessionActivities(ids)
+	if err != nil {
+		return nil, 0, err
+	}
+	for i := range sessions {
+		sessions[i].Activity = activities[sessions[i].SessionID]
 	}
 
 	// 当 llm_calls 无记录时，从 sessions.messages 估算（常见于容器/代理场景）
@@ -595,9 +761,72 @@ func (s *Service) GetSessionGraph(sessionID string) (*SessionGraph, error) {
 		return nil, gorm.ErrRecordNotFound
 	}
 
+	return s.buildTaskGraph(sessionID, tasks)
+}
+
+// GetTaskGraph follows recorded A2A spans, beginning with exactly one task.
+func (s *Service) GetTaskGraph(taskID string) (*SessionGraph, error) {
+	var graph *SessionGraph
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		graph, err = NewService(tx).getTaskGraph(taskID)
+		return err
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	return graph, err
+}
+
+func (s *Service) getTaskGraph(taskID string) (*SessionGraph, error) {
+	root, err := s.GetTaskExecution(taskID)
+	if err != nil {
+		return nil, err
+	}
+	var tasks []models.TaskExecution
+	err = s.db.Raw(`
+		WITH RECURSIVE chain AS (
+		    SELECT * FROM task_executions WHERE task_id = ?
+		    UNION
+		    SELECT child.* FROM chain parent
+		    JOIN tool_calls tc ON tc.task_id = parent.task_id AND tc.tool_type = 'a2a'
+		    JOIN task_executions child ON child.result->>'parent_span_id' = tc.span_id
+		        AND child.result->>'agent_id' = tc.agent_id
+		        AND child.session_id = parent.session_id
+		        AND child.result->>'trace_id' = parent.result->>'trace_id'
+		)
+		SELECT * FROM chain ORDER BY (task_id = ?) DESC, start_time ASC, task_id ASC
+	`, taskID, taskID).Scan(&tasks).Error
+	if err != nil {
+		return nil, err
+	}
+	graph, err := s.buildTaskGraph(root.SessionID, tasks)
+	if err != nil {
+		return nil, err
+	}
+	if root.Managed {
+		ids := make([]string, 0, len(tasks))
+		for _, task := range tasks {
+			ids = append(ids, task.TaskID)
+		}
+		var attempts []models.TaskAttempt
+		if err := s.db.Where("task_id IN ?", ids).Order("started_at, id").Find(&attempts).Error; err != nil {
+			return nil, err
+		}
+		graph.AttemptsByTask = make(map[string][]models.TaskAttempt)
+		for _, attempt := range attempts {
+			graph.AttemptsByTask[attempt.TaskID] = append(graph.AttemptsByTask[attempt.TaskID], attempt)
+		}
+		graph.Attempts = graph.AttemptsByTask[taskID]
+	}
+	return graph, nil
+}
+
+func (s *Service) buildTaskGraph(sessionID string, tasks []models.TaskExecution) (*SessionGraph, error) {
 	taskIDs := make([]string, 0, len(tasks))
+	taskAgents := make(map[string]string, len(tasks))
 	for _, t := range tasks {
 		taskIDs = append(taskIDs, t.TaskID)
+		if agentID, ok := t.Result["agent_id"].(string); ok && t.RootSpanID != "" {
+			taskAgents[t.RootSpanID] = agentID
+		}
 	}
 
 	var agentCalls []models.AgentCall
@@ -612,9 +841,24 @@ func (s *Service) GetSessionGraph(sessionID string) (*SessionGraph, error) {
 			agentNameByID[a.AgentID] = a.AgentName
 		}
 	}
+	var agentIDs []string
+	for _, id := range taskAgents {
+		if agentNameByID[id] == "" {
+			agentIDs = append(agentIDs, id)
+		}
+	}
+	if len(agentIDs) > 0 {
+		var agents []models.Agent
+		if err := s.db.Select("id", "name").Where("id IN ?", agentIDs).Find(&agents).Error; err != nil {
+			return nil, err
+		}
+		for _, agent := range agents {
+			agentNameByID[agent.ID] = agent.Name
+		}
+	}
 
 	var toolCalls []models.ToolCall
-	if err := s.db.Where("task_id IN ?", taskIDs).Find(&toolCalls).Error; err != nil {
+	if err := s.db.Where("task_id IN ?", taskIDs).Order("start_time ASC, id ASC").Find(&toolCalls).Error; err != nil {
 		return nil, err
 	}
 
@@ -653,13 +897,35 @@ func (s *Service) GetSessionGraph(sessionID string) (*SessionGraph, error) {
 		}
 		addNode("agent:"+a.AgentID, label, "agent")
 	}
+	for _, id := range taskAgents {
+		label := agentNameByID[id]
+		if label == "" {
+			label = id
+		}
+		addNode("agent:"+id, label, "agent")
+	}
 
+	delegationCallbacks := make(map[string]bool)
 	for _, tc := range toolCalls {
-		parentAgent, ok := agentBySpan[derefString(tc.ParentSpanID)]
-		if !ok {
+		if id, ok := tc.Input["callback_id"].(string); tc.ToolType == "a2a" && ok && id != "" {
+			delegationCallbacks[tc.TaskID+":"+id] = true
+		}
+	}
+	for _, tc := range toolCalls {
+		parentSpan := derefString(tc.ParentSpanID)
+		sourceID := agentBySpan[parentSpan].AgentID
+		if sourceID == "" {
+			sourceID = taskAgents[parentSpan]
+		}
+		if sourceID == "" {
 			continue
 		}
-		source := "agent:" + parentAgent.AgentID
+		source := "agent:" + sourceID
+		label := agentNameByID[sourceID]
+		if label == "" {
+			label = sourceID
+		}
+		addNode(source, label, "agent")
 		if tc.ToolType == "a2a" && tc.AgentID != "" {
 			targetLabel := agentNameByID[tc.AgentID]
 			if targetLabel == "" {
@@ -671,10 +937,7 @@ func (s *Service) GetSessionGraph(sessionID string) (*SessionGraph, error) {
 			continue
 		}
 		if tc.ToolType == "mcp" {
-			mcpKey := tc.ServerURL
-			if mcpKey == "" {
-				mcpKey = tc.ToolName
-			}
+			mcpKey := tc.ServerURL + "#" + tc.ToolName
 			target := "mcp:" + mcpKey
 			label := tc.ToolName
 			if label == "" {
@@ -683,6 +946,14 @@ func (s *Service) GetSessionGraph(sessionID string) (*SessionGraph, error) {
 			addNode(target, label, "mcp")
 			addEdge(source, target, "mcp")
 		}
+		if tc.ToolType == "callback" {
+			if id, ok := tc.Input["callback_id"].(string); tc.Input["kind"] == "a2a_task" && ok && delegationCallbacks[tc.TaskID+":"+id] {
+				continue
+			}
+			target := "callback:" + tc.ID
+			addNode(target, tc.ToolName, "callback")
+			addEdge(source, target, "callback")
+		}
 	}
 
 	graph := &SessionGraph{
@@ -690,6 +961,20 @@ func (s *Service) GetSessionGraph(sessionID string) (*SessionGraph, error) {
 		Tasks:     tasks,
 		Nodes:     make([]SessionGraphNode, 0, len(nodes)),
 		Edges:     make([]SessionGraphEdge, 0, len(edges)),
+	}
+	graph.CallsByTask = make(map[string][]models.ToolCall, len(taskIDs))
+	for _, id := range taskIDs {
+		graph.CallsByTask[id] = []models.ToolCall{}
+	}
+	for _, call := range toolCalls {
+		graph.CallsByTask[call.TaskID] = append(graph.CallsByTask[call.TaskID], call)
+	}
+	if sessionID != "" {
+		activity, err := s.GetSessionActivity(sessionID)
+		if err != nil {
+			return nil, err
+		}
+		graph.Activity = activity
 	}
 	for _, n := range nodes {
 		graph.Nodes = append(graph.Nodes, n)

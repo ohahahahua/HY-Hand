@@ -6,6 +6,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/hy-hand/backend/internal/api/middleware"
 	"github.com/hy-hand/backend/internal/database/models"
 	"github.com/hy-hand/backend/internal/mcp"
 )
@@ -46,6 +47,10 @@ func (h *MCPHandler) GetMCPServer(c *gin.Context) {
 		return
 	}
 
+	if c.GetBool(middleware.ContextKeySkillToken) {
+		c.JSON(http.StatusOK, gin.H{"id": server.ID, "url": server.URL})
+		return
+	}
 	c.JSON(http.StatusOK, server)
 }
 
@@ -57,6 +62,14 @@ func (h *MCPHandler) ListMCPServers(c *gin.Context) {
 		return
 	}
 
+	if c.GetBool(middleware.ContextKeySkillToken) {
+		items := make([]gin.H, 0, len(servers))
+		for _, server := range servers {
+			items = append(items, gin.H{"id": server.ID, "name": server.Name, "enabled": server.Enabled})
+		}
+		c.JSON(http.StatusOK, items)
+		return
+	}
 	c.JSON(http.StatusOK, servers)
 }
 

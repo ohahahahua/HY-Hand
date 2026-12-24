@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/hy-hand/backend/internal/agent"
+	"github.com/hy-hand/backend/internal/api/middleware"
 	"github.com/hy-hand/backend/internal/database/models"
 	"github.com/hy-hand/backend/internal/llm"
 	"github.com/hy-hand/backend/internal/llm/capabilities"
@@ -93,6 +94,15 @@ func (h *LLMHandler) ListConfigs(c *gin.Context) {
 		return
 	}
 
+	if c.GetBool(middleware.ContextKeySkillToken) {
+		items := make([]gin.H, 0, len(configs))
+		for _, config := range configs {
+			items = append(items, gin.H{"id": config.ID, "name": config.Name, "provider": config.Provider,
+				"model": config.Model, "enabled": config.Enabled, "is_default": config.IsDefault})
+		}
+		c.JSON(http.StatusOK, items)
+		return
+	}
 	c.JSON(http.StatusOK, configs)
 }
 

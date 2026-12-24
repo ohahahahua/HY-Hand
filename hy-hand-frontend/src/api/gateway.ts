@@ -1,4 +1,4 @@
-import http from './request'
+import { http } from './request'
 
 export interface RouteEntry {
   agent_id: string

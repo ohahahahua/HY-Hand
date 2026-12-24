@@ -1,0 +1,9 @@
+FROM golang:1.25-alpine AS build
+WORKDIR /src
+COPY mcp_server.go .
+RUN CGO_ENABLED=0 go build -trimpath -o /settlement-mcp mcp_server.go
+
+FROM scratch
+COPY --from=build /settlement-mcp /settlement-mcp
+USER 65534:65534
+ENTRYPOINT ["/settlement-mcp"]

@@ -39,7 +39,7 @@
           <template #default="{ row }">
             <el-switch
               v-model="row.enabled"
-              @change="(val: boolean) => handleToggleEnabled(row, val)"
+              @change="val => handleToggleEnabled(row, val === true)"
               :loading="row._toggling"
               size="small"
             />
@@ -134,7 +134,7 @@
         </el-form-item>
         <el-form-item label="使用代理">
           <div style="display: flex; align-items: center; gap: 12px;">
-            <el-switch v-model="proxyEnabled" @change="onProxyEnabledChange" />
+            <el-switch v-model="proxyEnabled" @change="val => onProxyEnabledChange(val === true)" />
             <span style="color: #909399; font-size: 12px;">
               {{ proxyEnabled ? '已开启' : '未开启' }}
             </span>

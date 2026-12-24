@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/hy-hand/backend/internal/config"
@@ -71,6 +72,13 @@ func Connect(cfg *config.DatabaseConfig) error {
 	if err != nil {
 		return fmt.Errorf("failed to connect database: %w", err)
 	}
+	pool, err := db.DB()
+	if err != nil {
+		return err
+	}
+	pool.SetMaxOpenConns(24)
+	pool.SetMaxIdleConns(8)
+	pool.SetConnMaxIdleTime(time.Minute)
 
 	DB = db
 	return nil
@@ -90,10 +98,20 @@ func AutoMigrate() error {
 		&models.AgentMCPServerBinding{},
 		&models.Session{},
 		&models.TaskExecution{},
+		&models.ExecutionJob{},
+		&models.TaskAttempt{},
+		&models.TaskContinuation{},
+		&models.CallbackWait{},
+		&models.CallbackEvent{},
+		&models.ApprovalRequest{},
 		&models.AgentCall{},
 		&models.LLMCall{},
 		&models.ToolCall{},
+		&models.AgentSchedule{},
+		&models.AgentScheduleRun{},
 		&models.User{},
+		&models.SkillToken{},
+		&models.KnowledgeRevision{},
 	)
 	if err != nil {
 		return err

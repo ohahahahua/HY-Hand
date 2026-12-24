@@ -85,6 +85,8 @@
           
           <!-- LLM 配置信息 -->
           <div class="agent-meta">
+            <el-button v-if="auth.isAdmin && agent.config?.knowledge_revision" link type="primary"
+              @click.stop="openKnowledge(agent.config.knowledge_revision)">查看知识库</el-button>
             <div class="meta-item" v-if="agent.config?.llm_config_id">
               <el-icon><Setting /></el-icon>
               <span :class="{ disabled: getLLMConfig(agent.config.llm_config_id)?.enabled === false }">
@@ -200,6 +202,20 @@
     </el-dialog>
 
     <!-- 导入对话框 -->
+    <el-drawer v-model="knowledgeVisible" title="Agent 知识库" size="min(600px, 100%)">
+      <div v-loading="knowledgeLoading">
+        <template v-if="knowledge">
+          <p>{{ knowledge.workflow }} · {{ knowledge.revision.slice(0, 10) }}</p>
+          <el-input v-model="knowledgeQuery" clearable placeholder="搜索标题、来源或原文" />
+          <details v-for="section in filteredKnowledge" :key="section.title + section.source" class="knowledge-section">
+            <summary>{{ section.title }}</summary>
+            <p>{{ section.source }}</p>
+            <div>{{ section.text }}</div>
+          </details>
+          <el-empty v-if="!filteredKnowledge.length" description="没有匹配的资料" />
+        </template>
+      </div>
+    </el-drawer>
     <el-dialog v-model="showImportDialog" title="导入 Agent" width="600px">
       <el-alert type="info" :closable="false" style="margin-bottom: 15px;">
         支持导入之前导出的 JSON 配置文件，或粘贴 JSON 数据
@@ -236,10 +252,35 @@ import { ref, reactive, computed, onMounted, onUnmounted, onActivated, onDeactiv
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox, type FormInstance } from 'element-plus'
 import { agentApi } from '@/api/agent'
+import { useAuthStore } from '@/stores/auth'
 import { llmApi } from '@/api/llm'
 import type { Agent, LLMConfig } from '@/types'
 
 const router = useRouter()
+const auth = useAuthStore()
+const knowledgeVisible = ref(false)
+const knowledgeLoading = ref(false)
+const knowledgeQuery = ref('')
+const knowledge = ref<Awaited<ReturnType<typeof agentApi.knowledge>>>()
+const filteredKnowledge = computed(() => {
+  const term = knowledgeQuery.value.trim().toLowerCase()
+  return (knowledge.value?.sections || []).filter(section =>
+    [section.title, section.source, section.text].some(value => value.toLowerCase().includes(term)))
+})
+const openKnowledge = async (revision: string) => {
+  knowledge.value = undefined
+  knowledgeQuery.value = ''
+  knowledgeVisible.value = true
+  knowledgeLoading.value = true
+  try {
+    knowledge.value = await agentApi.knowledge(revision)
+  } catch {
+    knowledgeVisible.value = false
+    ElMessage.error('无法加载知识库')
+  } finally {
+    knowledgeLoading.value = false
+  }
+}
 
 // 视图模式：user 用户 Agent，system 系统 Agent
 const viewMode = ref<'user' | 'system'>('user')
@@ -886,6 +927,10 @@ onUnmounted(() => {
   cursor: help;
 }
 
+.knowledge-section { padding: 14px 0; border-bottom: 1px solid var(--el-border-color-light); overflow-wrap: anywhere; }
+.knowledge-section summary { cursor: pointer; font-weight: 600; }
+.knowledge-section p { color: var(--el-text-color-secondary); font-size: 12px; }
+.knowledge-section div { white-space: pre-wrap; line-height: 1.7; }
 .help-icon:hover {
   color: #409eff;
 }
