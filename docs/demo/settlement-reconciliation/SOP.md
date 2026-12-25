@@ -86,5 +86,5 @@
 
 - `data/` 保存五张虚构输入表。`validation/` 保存两份验收对照文件。
 - `generate_dataset.py` 用 Python 标准库重新生成同一批演示数据。
-- `mcp_server.go` 提供批量核对 MCP。每次调用读取挂载在 `/data` 的五张输入表，返回同一份原始数据快照的标识和可回查的记录键。
+- `mcp_server.go` 提供批量核对 MCP。每次调用通过 `HY_MONTHLY_API` 查询模拟业务接口，返回同一份原始数据快照的标识和可回查的记录键。
 - `run_demo.py` 使用管理 MCP 读取 Builder Skill、发现工具、预览并部署候选链，再核对本轮工具证据和验收对照。需要先运行批量 MCP 容器 `hy-settlement-demo-mcp`，并连接已有的 HY-Hand 管理环境。脚本不会发布或配置定时任务。

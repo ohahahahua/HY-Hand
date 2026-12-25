@@ -1,0 +1,10 @@
+FROM python:3.12-slim
+WORKDIR /app
+COPY scripts/agent-mcp/requirements.lock ./
+RUN pip install --no-cache-dir -r requirements.lock
+COPY scripts/agent-mcp/server.py scripts/agent-mcp/workflow.py ./scripts/agent-mcp/
+COPY skills/hy-hand-builder/ ./skills/hy-hand-builder/
+RUN mkdir /state && chown 65534:65534 /state
+ENV HY_HAND_STATE=/state
+USER 65534:65534
+CMD ["python", "-B", "scripts/agent-mcp/server.py", "--remote"]

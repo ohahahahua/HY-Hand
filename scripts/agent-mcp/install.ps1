@@ -22,14 +22,14 @@ try {
 }
 $profile = "$($Platform.DnsSafeHost)-$($Platform.Port)" -replace '[^A-Za-z0-9_-]', '-'
 $clientDir = Join-Path $InstallRoot $profile
-$archive = Join-Path $clientDir 'hy-hand-builder-client.zip'
 $runtime = Join-Path $clientDir 'runtime'
-New-Item -ItemType Directory -Force -Path $clientDir, $SkillsDirectory | Out-Null
-Invoke-WebRequest -UseBasicParsing -Uri "$origin/skills/hy-hand-builder-client.zip" -OutFile $archive -MaximumRedirection 0 -TimeoutSec 30
-Expand-Archive -LiteralPath $archive -DestinationPath $runtime -Force
-$skillSource = Join-Path $runtime 'skills/hy-hand-builder'
-Copy-Item -LiteralPath $skillSource -Destination $SkillsDirectory -Recurse -Force
 $bridge = Join-Path $runtime 'scripts/agent-mcp'
+$skillSource = Join-Path $runtime 'skills/hy-hand-builder'
+New-Item -ItemType Directory -Force -Path $bridge, $skillSource, $SkillsDirectory | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'server.py'), (Join-Path $PSScriptRoot 'workflow.py'), (Join-Path $PSScriptRoot 'requirements.txt') -Destination $bridge -Force
+$skill = Join-Path $PSScriptRoot '../../skills/hy-hand-builder'
+Copy-Item -LiteralPath (Join-Path $skill 'SKILL.md'), (Join-Path $skill 'example.json') -Destination $skillSource -Force
+Copy-Item -LiteralPath $skillSource -Destination $SkillsDirectory -Recurse -Force
 $venv = Join-Path $clientDir '.venv'
 $python = Join-Path $venv 'Scripts/python.exe'
 if (!(Test-Path -LiteralPath $python)) {

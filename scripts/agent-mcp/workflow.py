@@ -7,6 +7,7 @@ import time
 from contextlib import contextmanager
 from graphlib import TopologicalSorter, CycleError
 from pathlib import Path
+from contextvars import ContextVar
 from typing import Annotated, Literal
 
 from filelock import FileLock
@@ -126,12 +127,16 @@ def digest(value):
 ROOT = Path(os.getenv("HY_HAND_STATE", Path(os.getenv("LOCALAPPDATA", Path.home())) / "HY-Hand" / "workflows"))
 
 
+state_root = ContextVar("state_root", default=ROOT)
+
+
 @contextmanager
 def ledger(key):
     if not re.fullmatch("[a-z][a-z0-9_-]{0,47}", key):
         raise ValueError("流程标识无效")
-    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = ROOT / f"flow-{key}.json"
+    root = state_root.get()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = root / f"flow-{key}.json"
     with FileLock(str(path) + ".lock", timeout=3):
         data = json.loads(path.read_text("utf-8")) if path.exists() else {"active": None, "versions": {}}
 

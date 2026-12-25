@@ -2,9 +2,8 @@
 package main
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/csv"
+	"net/url"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +11,7 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
+
 	"reflect"
 	"slices"
 	"strconv"
@@ -45,44 +44,51 @@ type dataset struct {
 	counts map[string]int
 }
 
-func loadDataset(dir, shop string) (dataset, error) {
+var apiClient = &http.Client{Timeout: 10 * time.Second}
+
+func loadDataset(endpoint, shop, order, batch string) (dataset, error) {
 	if shop != "" && shopCurrency[shop] == "" {
 		return dataset{}, errors.New("shop_id must be US-DEMO, EU-DEMO or UK-DEMO")
 	}
-	data := dataset{tables: make(map[string][]row), counts: make(map[string]int)}
-	hash := sha256.New()
+	query := url.Values{}
+	for key, value := range map[string]string{"shop_id": shop, "order_id": order, "batch_id": batch} {
+		if value != "" {
+			query.Set(key, value)
+		}
+	}
+	response, err := apiClient.Get(endpoint + "?" + query.Encode())
+	if err != nil {
+		return dataset{}, fmt.Errorf("monthly API unavailable: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return dataset{}, fmt.Errorf("monthly API returned %s", response.Status)
+	}
+	var payload struct {
+		Snapshot string
+		AsOf     string `json:"as_of"`
+		Tables   map[string][]row
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 16<<20))
+	if err != nil || len(body) == 16<<20 || json.Unmarshal(body, &payload) != nil || payload.Snapshot == "" || payload.AsOf != cutoff {
+		return dataset{}, errors.New("invalid monthly API snapshot")
+	}
+	data := dataset{id: payload.Snapshot, tables: make(map[string][]row), counts: make(map[string]int)}
 	for _, table := range tables {
-		filename := table.name + ".csv"
-		file, err := os.Open(filepath.Join(dir, filename))
-		if err != nil {
-			return dataset{}, fmt.Errorf("%s unavailable", filename)
+		if order != "" && table.name != "orders" || batch != "" && table.name != "payouts" && table.name != "bank_credits" {
+			continue
 		}
-		contents, err := io.ReadAll(io.LimitReader(file, 4<<20))
-		file.Close()
-		if err != nil || len(contents) == 4<<20 {
-			return dataset{}, fmt.Errorf("%s unreadable or too large", filename)
+		records, ok := payload.Tables[table.name]
+		if !ok || records == nil {
+			return dataset{}, fmt.Errorf("%s missing from API", table.name)
 		}
-		fmt.Fprintf(hash, "%s:%d:", filename, len(contents))
-		hash.Write(contents)
-		reader := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(contents, []byte{0xef, 0xbb, 0xbf})))
-		header, err := reader.Read()
-		if err != nil || !slices.Equal(header, table.columns) {
-			return dataset{}, fmt.Errorf("%s header does not match the SOP", filename)
-		}
+		filename := table.name
 		data.counts[table.name] = 0
-		for line := 2; ; line++ {
-			record, err := reader.Read()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return dataset{}, fmt.Errorf("%s line %d is malformed", filename, line)
-			}
-			r := row{}
-			for i, key := range header {
-				value := strings.TrimSpace(record[i])
+		for line, r := range records {
+			for _, key := range table.columns {
+				value := strings.TrimSpace(r[key])
 				if value == "" {
-					return dataset{}, fmt.Errorf("%s line %d %s is empty", filename, line, key)
+					return dataset{}, fmt.Errorf("%s record %d %s is empty", filename, line, key)
 				}
 				if strings.HasSuffix(key, "_minor") {
 					amount, err := strconv.ParseInt(value, 10, 64)
@@ -107,7 +113,7 @@ func loadDataset(dir, shop string) (dataset, error) {
 			}
 		}
 	}
-	data.id = fmt.Sprintf("%x", hash.Sum(nil))
+
 	return data, nil
 }
 
@@ -176,13 +182,13 @@ func orderChecks(data dataset) ([]exception, map[string]bool, error) {
 			if !reflect.DeepEqual(earlier, r) {
 				return nil, nil, fmt.Errorf("conflicting settlement ID: %s", eid)
 			}
-			found = append(found, flag("DUPLICATE_SETTLEMENT", shop, batch, r["settlement_id"], "settlements.csv", r["currency"]))
+			found = append(found, flag("DUPLICATE_SETTLEMENT", shop, batch, r["settlement_id"], "settlements", r["currency"]))
 			blocked[batch] = true
 			continue
 		}
 		seenEntries[eid] = r
 		if ordersRow == nil {
-			found = append(found, flag("ORPHAN_SETTLEMENT", shop, batch, r["settlement_id"], "settlements.csv", r["currency"]))
+			found = append(found, flag("ORPHAN_SETTLEMENT", shop, batch, r["settlement_id"], "settlements", r["currency"]))
 			blocked[batch] = true
 			continue
 		}
@@ -192,10 +198,10 @@ func orderChecks(data dataset) ([]exception, map[string]bool, error) {
 		seenOrders[id] = true
 		currency := ordersRow["currency"]
 		add := func(code string, want, got int64) {
-			found = append(found, flag(code, shop, batch, r["settlement_id"], "settlements.csv|orders.csv", currency).amounts(want, got))
+			found = append(found, flag(code, shop, batch, r["settlement_id"], "settlements|orders", currency).amounts(want, got))
 		}
 		if currency != r["currency"] {
-			found = append(found, flag("CURRENCY_MISMATCH", shop, batch, r["settlement_id"], "settlements.csv|orders.csv", currency))
+			found = append(found, flag("CURRENCY_MISMATCH", shop, batch, r["settlement_id"], "settlements|orders", currency))
 			blocked[batch] = true
 			continue
 		}
@@ -209,9 +215,9 @@ func orderChecks(data dataset) ([]exception, map[string]bool, error) {
 		}
 		if got, want := minor(r, "refund_minor"), refunds[id]; got != want {
 			if got == 0 {
-				found = append(found, flag("REFUND_MISSING", shop, batch, refundKeys[id], "refunds.csv|settlements.csv", currency).amounts(want, got))
+				found = append(found, flag("REFUND_MISSING", shop, batch, refundKeys[id], "refunds|settlements", currency).amounts(want, got))
 			} else {
-				found = append(found, flag("REFUND_MISMATCH", shop, batch, r["settlement_id"], "refunds.csv|settlements.csv", currency).amounts(want, got))
+				found = append(found, flag("REFUND_MISMATCH", shop, batch, r["settlement_id"], "refunds|settlements", currency).amounts(want, got))
 			}
 		}
 	}
@@ -219,7 +225,7 @@ func orderChecks(data dataset) ([]exception, map[string]bool, error) {
 		sold, _ := time.Parse("2006-01-02", r["sale_date"])
 		if !seenOrders[key(r, "order_id")] && sold.AddDate(0, 0, 2).Format(time.DateOnly) <= cutoff {
 			batch := r["expected_batch_id"]
-			found = append(found, flag("ORDER_UNSETTLED", r["shop_id"], batch, r["order_id"], "orders.csv|settlements.csv", r["currency"]))
+			found = append(found, flag("ORDER_UNSETTLED", r["shop_id"], batch, r["order_id"], "orders|settlements", r["currency"]))
 			blocked[batch] = true
 		}
 	}
@@ -247,13 +253,13 @@ func bankChecks(data dataset, blocked map[string]bool) ([]exception, []string, [
 			if !reflect.DeepEqual(earlier, r) {
 				return nil, nil, nil, fmt.Errorf("conflicting bank ID: %s", id)
 			}
-			found = append(found, flag("DUPLICATE_BANK_CREDIT", shop, batch, r["bank_id"], "bank_credits.csv", currency))
+			found = append(found, flag("DUPLICATE_BANK_CREDIT", shop, batch, r["bank_id"], "bank_credits", currency))
 			continue
 		}
 		seen[id] = r
 		payout := payouts[key(r, "reference")]
 		if payout == nil {
-			found = append(found, flag("UNMATCHED_BANK_CREDIT", shop, "", r["bank_id"], "bank_credits.csv|payouts.csv", currency))
+			found = append(found, flag("UNMATCHED_BANK_CREDIT", shop, "", r["bank_id"], "bank_credits|payouts", currency))
 			continue
 		}
 		if payout["currency"] != currency {
@@ -272,7 +278,7 @@ func bankChecks(data dataset, blocked map[string]bool) ([]exception, []string, [
 		}
 		lines := credits[key(r, "batch_id")]
 		if len(lines) == 0 {
-			found = append(found, flag("PAYOUT_OVERDUE", shop, batch, batch, "payouts.csv|bank_credits.csv", currency))
+			found = append(found, flag("PAYOUT_OVERDUE", shop, batch, batch, "payouts|bank_credits", currency))
 			continue
 		}
 		var amount int64
@@ -285,7 +291,7 @@ func bankChecks(data dataset, blocked map[string]bool) ([]exception, []string, [
 			if amount > want {
 				code = "PAYOUT_OVER"
 			}
-			found = append(found, flag(code, shop, batch, lines[0]["bank_id"], "payouts.csv|bank_credits.csv", currency).amounts(want, amount))
+			found = append(found, flag(code, shop, batch, lines[0]["bank_id"], "payouts|bank_credits", currency).amounts(want, amount))
 		} else if len(lines) > 1 {
 			split = append(split, batch)
 		}
@@ -294,17 +300,17 @@ func bankChecks(data dataset, blocked map[string]bool) ([]exception, []string, [
 }
 
 var tools = map[string]string{
-	"validate_batch_exports":         "校验五张结算演示导出表，返回数据快照、行数和截止日。",
+	"validate_batch_exports":         "校验五类月结业务接口数据，返回数据快照、行数和截止日。",
 	"reconcile_order_export":         "批量核对订单、退款和平台结算，返回订单异常及隔离批次。",
 	"reconcile_bank_export":          "批量核对批次与银行入账，逐笔去重后返回银行异常、未到期及已匹配拆分打款。",
 	"assemble_reconciliation_report": "按统一数据快照复算各支路，返回全量结构化异常和可回查证据。",
 }
 
-func callTool(dir, name, shop string) (object, error) {
+func callTool(endpoint, name, shop string) (object, error) {
 	if _, ok := tools[name]; !ok {
 		return nil, errors.New("unknown tool")
 	}
-	data, err := loadDataset(dir, shop)
+	data, err := loadDataset(endpoint, shop, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -345,15 +351,15 @@ func callTool(dir, name, shop string) (object, error) {
 	return result, nil
 }
 
-func lookupOrder(dir, shop, order string) (object, error) {
+func lookupOrder(endpoint, shop, order string) (object, error) {
 	if shop == "" || order == "" {
 		return nil, errors.New("shop_id and order_id are required")
 	}
-	data, err := loadDataset(dir, shop)
+	data, err := loadDataset(endpoint, shop, order, "")
 	if err != nil {
 		return nil, err
 	}
-	result := object{"status": "NOT_FOUND", "source": "orders.csv", "shop_id": shop,
+	result := object{"status": "NOT_FOUND", "source": "orders", "shop_id": shop,
 		"order_id": order, "snapshot": data.id}
 	for _, record := range data.tables["orders"] {
 		if record["order_id"] != order {
@@ -368,11 +374,11 @@ func lookupOrder(dir, shop, order string) (object, error) {
 	return result, nil
 }
 
-func lookupPayout(dir, shop, batch string) (object, error) {
+func lookupPayout(endpoint, shop, batch string) (object, error) {
 	if shop == "" || batch == "" {
 		return nil, errors.New("shop_id and batch_id are required")
 	}
-	data, err := loadDataset(dir, shop)
+	data, err := loadDataset(endpoint, shop, "", batch)
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +425,7 @@ const (
 	payoutEvidenceTool = "lookup_export_payout"
 )
 
-func handler(dir, evidenceTool string) http.HandlerFunc {
+func handler(endpoint, evidenceTool string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     any
@@ -447,14 +453,16 @@ func handler(dir, evidenceTool string) http.HandlerFunc {
 			return
 		case "tools/list":
 			if evidenceTool != "" {
-				key, description := "order_id", "按店铺和订单号查询月结导出表中的原始订单凭证。"
+				key, description := "order_id", "按店铺和订单号查询月结接口中的原始订单凭证。"
+				idDescription := "原样传入用户给出的完整订单号，保留店铺前缀。不得自行编造编号。"
 				if evidenceTool == payoutEvidenceTool {
 					key, description = "batch_id", "按店铺和批次查询打款申报与银行原始流水，返回按币种计算的差额。"
+					idDescription = "原样传入完整批次号，格式为店铺编号加 -B 和两位数字。不要改写为年月编号。单笔查询只查指定批次。"
 				}
 				reply["result"] = object{"tools": []object{{
 					"name": evidenceTool, "description": description,
 					"inputSchema": object{"type": "object", "required": []string{"shop_id", key},
-						"properties": object{"shop_id": object{"type": "string"}, key: object{"type": "string"}}},
+						"properties": object{"shop_id": object{"type": "string", "description": "店铺编号，取业务编号的前两段，例如 UK-DEMO。", "enum": []string{"US-DEMO", "EU-DEMO", "UK-DEMO"}}, key: object{"type": "string", "description": idDescription}}},
 				}}}
 				break
 			}
@@ -471,11 +479,11 @@ func handler(dir, evidenceTool string) http.HandlerFunc {
 			var err error
 			switch {
 			case evidenceTool == "":
-				result, err = callTool(dir, req.Params.Name, req.Params.Arguments.ShopID)
+				result, err = callTool(endpoint, req.Params.Name, req.Params.Arguments.ShopID)
 			case req.Params.Name == evidenceTool && evidenceTool == orderEvidenceTool:
-				result, err = lookupOrder(dir, req.Params.Arguments.ShopID, req.Params.Arguments.OrderID)
+				result, err = lookupOrder(endpoint, req.Params.Arguments.ShopID, req.Params.Arguments.OrderID)
 			case req.Params.Name == evidenceTool && evidenceTool == payoutEvidenceTool:
-				result, err = lookupPayout(dir, req.Params.Arguments.ShopID, req.Params.Arguments.BatchID)
+				result, err = lookupPayout(endpoint, req.Params.Arguments.ShopID, req.Params.Arguments.BatchID)
 			default:
 				err = errors.New("unknown tool")
 			}
@@ -503,7 +511,11 @@ func main() {
 	if os.Getenv("HY_DEMO_PAYOUT_LOOKUP") == "1" {
 		evidenceTool = payoutEvidenceTool
 	}
-	mux.Handle("/mcp", handler("/data", evidenceTool))
+	endpoint := os.Getenv("HY_MONTHLY_API")
+	if endpoint == "" {
+		log.Fatal("HY_MONTHLY_API is required")
+	}
+	mux.Handle("/mcp", handler(endpoint, evidenceTool))
 	server := http.Server{Addr: ":8099", Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	log.Fatal(server.ListenAndServe())
 }

@@ -18,10 +18,7 @@ def write_rows(path, rows):
         writer.writerows(rows)
 
 
-def generate(output):
-    data_dir, validation_dir = output / "data", output / "validation"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    validation_dir.mkdir(parents=True, exist_ok=True)
+def build_records():
     orders, refunds, entries, payouts, bank, expected = [], [], [], [], [], []
     blocked_batches, pending_batches = [], []
 
@@ -110,6 +107,14 @@ def generate(output):
     flag("UNMATCHED_BANK_CREDIT", "EU-DEMO", "", "BANK-UNMATCHED-001", "EUR")
     files = {"orders.csv": orders, "refunds.csv": refunds, "settlements.csv": entries,
              "payouts.csv": payouts, "bank_credits.csv": bank}
+    return files, expected, blocked_batches, pending_batches
+
+
+def generate(output):
+    data_dir, validation_dir = output / "data", output / "validation"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    validation_dir.mkdir(parents=True, exist_ok=True)
+    files, expected, blocked_batches, pending_batches = build_records()
     for name, rows in files.items():
         write_rows(data_dir / name, rows)
     write_rows(validation_dir / "expected_flags.csv", expected)

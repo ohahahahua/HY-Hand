@@ -1,6 +1,7 @@
 """Local HY-Hand management MCP for trusted clients."""
 import sys
 from functools import partial
+from contextvars import ContextVar
 from typing import Literal
 import json
 import os
@@ -18,6 +19,9 @@ from workflow import Binding, Capability, Workflow, Key, Text
 
 server = FastMCP("HY-Hand", stateless_http=True, json_response=True)
 LOCAL_URL = "http://127.0.0.1:8081"
+# One business turn can include several sequential A2A calls. Keep connection
+# setup bounded separately from the time spent waiting for the final reply.
+CHAT_TIMEOUT = httpx.Timeout(600, connect=10, write=35, pool=35)
 
 
 def gateway_url():
@@ -34,7 +38,15 @@ def gateway_url():
     return url
 
 
+request_token = ContextVar("request_token", default=None)
+
+
 def connect():
+    token = request_token.get()
+    if token is not None:
+        return httpx.Client(base_url=f"{gateway_url()}/api/", trust_env=False, timeout=35,
+                            headers={"Authorization": "Bearer " + token})
+
     url = gateway_url()
     token = None
     credential_file = os.getenv("HY_HAND_SKILL_CREDENTIAL_FILE")
@@ -237,11 +249,11 @@ def version(data, revision):
 
 @server.tool()
 def list_workflows() -> list[dict]:
-    """列出本客户端已登记的工作流及已通过全部用例的版本，用于自然语言选择入口。"""
+    """列出当前凭证下的候选及已发布版本。online 表示在线，verified 表示已通过全部发布检查。"""
     rows = []
     with connect() as client:
         running = {a["id"] for a in request(client, "agents") or [] if a["status"] == "running"}
-    for path in sorted(wf.ROOT.glob("flow-*.json")):
+    for path in sorted(wf.state_root.get().glob("flow-*.json")):
         key = path.stem.removeprefix("flow-")
         # ledger commits by atomic replacement. Listing should not wait for a long model call.
         data = json.loads(path.read_text("utf-8"))
@@ -361,10 +373,10 @@ def execute(c, v, message, allow_tools, node, session_id=None, *, include_trace=
         body["session_id"] = session_id
     auth = c.headers.get("Authorization", "")
     if auth.startswith("Bearer hy_skill_"):
-        with httpx.Client(base_url=c.base_url, headers={"Authorization": auth}, trust_env=False, timeout=180) as gateway:
+        with httpx.Client(base_url=c.base_url, headers={"Authorization": auth}, trust_env=False, timeout=CHAT_TIMEOUT) as gateway:
             out = request(gateway, f"builder/agents/{v['ids'][node]}/chat", body)
     else:
-        with httpx.Client(base_url=c.base_url, trust_env=False, timeout=180) as gateway:
+        with httpx.Client(base_url=c.base_url, trust_env=False, timeout=CHAT_TIMEOUT) as gateway:
             out = request(gateway, f"gateway/{v['ids'][node]}/api/chat", body)
     if include_trace:
         # The gateway returns trace metadata separately from model-generated text.
@@ -374,7 +386,48 @@ def execute(c, v, message, allow_tools, node, session_id=None, *, include_trace=
     return out["response"], out["session_id"]
 
 
-def verify_fresh_mcp(c, sid, turn_id, entry_id, bindings, required):
+def payout_receipt(call, answer):
+    """Format only the verified bank records from this turn, without another model call."""
+    result = call["output"]
+    if isinstance(result, str):
+        result = json.loads(result)
+    args = call["input"]
+    shop, batch = args["shop_id"], args["batch_id"]
+    if result["shop_id"] != shop or result["batch_id"] != batch:
+        raise ValueError("打款凭证与查询参数不一致")
+    if result["status"] == "NOT_FOUND":
+        return f"**{shop} · {batch}**　未找到打款记录，待核实。"
+    if result["status"] != "FOUND":
+        raise ValueError("打款凭证状态无效")
+    currency = result["currency"]
+    if currency not in {"USD", "EUR", "GBP"}:
+        raise ValueError("不支持的币种")
+
+    def money(minor):
+        amount = int(minor)
+        whole, cents = divmod(abs(amount), 100)
+        return f"{'-' if amount < 0 else ''}{whole:,}.{cents:02d}"
+
+    rows = [f"**{shop} · {batch}（{currency}）**", "", "| 银行流水号 | 入账日 | 金额 |", "|---|---|---:|"]
+    total = 0
+    complete = bool(result["credits"])
+    for credit in result["credits"]:
+        if (credit["shop_id"], credit["reference"], credit["currency"]) != (shop, batch, currency):
+            raise ValueError("流水与打款凭证不一致")
+        total += int(credit["amount_minor"])
+        complete = complete and all(field in answer for field in (
+            credit["bank_id"], credit["booked_date"], money(credit["amount_minor"])))
+        rows.append(f"| {credit['bank_id']} | {credit['booked_date']} | {money(credit['amount_minor'])} |")
+    if not result["credits"]:
+        rows.append("| 截止日内无匹配流水 | — | — |")
+    expected = int(result["expected_minor"])
+    if total != int(result["actual_minor"]) or total - expected != int(result["delta_minor"]):
+        raise ValueError("流水合计或差额不一致")
+    rows.extend(["", f"申报 {money(expected)}，实到 {money(total)}，差额 {money(total - expected)}。"])
+    return "" if complete else "\n".join(rows)
+
+
+def verify_fresh_mcp(c, sid, turn_id, entry_id, bindings, required, requested_ids=(), answer=""):
     """Verify successful tool calls attached to this turn's server-generated trace."""
     from uuid import UUID
 
@@ -397,6 +450,8 @@ def verify_fresh_mcp(c, sid, turn_id, entry_id, bindings, required):
             children.setdefault(parent, []).append(task)
     pending = [roots[0]]
     visited, observed = set(), set()
+    queried_ids = set()
+    receipts = {}
     while pending:
         task = pending.pop()
         task_id = str(UUID(task["task_id"]))
@@ -414,8 +469,26 @@ def verify_fresh_mcp(c, sid, turn_id, entry_id, bindings, required):
                 tool = call["tool_name"]
                 if (agent_id, call["server_url"], tool) in bindings:
                     observed.add(tool)
+                    if tool == "lookup_export_payout" and tool in required:
+                        try:
+                            receipt = payout_receipt(call, answer)
+                            key = (call["input"]["shop_id"], call["input"]["batch_id"])
+                        except (ValueError, TypeError, KeyError):
+                            return {**evidence, "root_task_id": roots[0]["task_id"], "reason": "invalid_payout_evidence"}
+                        if key in receipts and receipts[key] != receipt:
+                            return {**evidence, "root_task_id": roots[0]["task_id"], "reason": "conflicting_payout_evidence"}
+                        receipts[key] = receipt
+                    if tool in required and isinstance(call.get("input"), dict):
+                        queried_ids.update(value for key, value in call["input"].items()
+                                           if key.endswith("_id") and key != "shop_id" and isinstance(value, str))
     missing = required - observed
+    if requested_ids and set(requested_ids) != queried_ids:
+        return {**evidence, "root_task_id": roots[0]["task_id"], "observed": sorted(observed),
+                "reason": "query_scope_mismatch", "missing_ids": sorted(set(requested_ids) - queried_ids),
+                "unexpected_ids": sorted(queried_ids - set(requested_ids))}
     passed = bool(observed) and not missing and len(visited) == len(tasks)
+    if passed and receipts:
+        evidence["payout_receipts"] = [receipt for receipt in receipts.values() if receipt]
     return {**evidence, "root_task_id": roots[0]["task_id"], "passed": passed, "observed": sorted(observed), "missing": sorted(missing),
             "reason": None if passed else "missing_fresh_mcp" if len(visited) == len(tasks)
             else "incomplete_turn_trace"}
@@ -482,7 +555,7 @@ def run_workflow(workflow: Key, message: Text, allow_tools: bool = False,
                  session_id: str | None = None, require_fresh_mcp: bool = False,
                  required_mcp_tools: list[Text] | None = None, revision: str = "",
                  history: list[dict[str, str]] | None = None) -> dict:
-    """运行已发布版本或指定候选版本。续轮传 session_id，复查时指定 require_fresh_mcp 和必需工具名。
+    """运行已发布版本或用户明确指定的在线候选版本。候选版本需传完整 revision，不会切换入口。续轮传 session_id，复查时指定 require_fresh_mcp 和必需工具名。
     history 可提供该会话中相关的实际用户或助手消息，省略时由平台恢复会话历史。
     """
     fresh = (require_fresh_mcp or bool(required_mcp_tools)
@@ -513,14 +586,44 @@ def run_workflow(workflow: Key, message: Text, allow_tools: bool = False,
         # Pass the requirement to the entry Agent, then verify independently of its reply.
         instruction = ("本轮需要真实 MCP 取数，不能沿用历史结果。入口可将查询委派给绑定工具的授权下游。"
                        "下游已完成本轮查询并返回证据时，直接使用本轮结果，不要重复调用。")
+        requested_ids = set()
         if required:
-            instruction += "本轮调用链必须包含：" + "、".join(sorted(required)) + "。"
+            # Only enforce explicit object identifiers for the monthly evidence tools.
+            if required <= {"lookup_export_order", "lookup_export_payout"}:
+                requested_ids = set(re.findall(r"(?<![A-Za-z0-9-])(?:US|EU|UK)-DEMO-[A-Z0-9]+(?:-[A-Z0-9]+)*(?![A-Za-z0-9-])", message))
+                if requested_ids:
+                    instruction += "逐字保留用户给出的业务编号，禁止自行猜测或扩展查询范围。"
+                    for identifier in sorted(requested_ids):
+                        shop = identifier[:7]
+                        field = "batch_id" if "lookup_export_payout" in required and "lookup_export_order" not in required else "order_id"
+                        if len(required) == 1:
+                            instruction += f"查询参数 shop_id={shop}，{field}={identifier}。委派时原样传递这两个字段。"
+            instruction += "最终答复应保留用户要求的逐笔明细。 本轮调用链必须包含：" + "、".join(sorted(required)) + "。"
+            # Resolve the first hop from the deployed graph, without assuming any job titles.
+            nodes = {node["key"]: node for node in v["spec"]["nodes"]}
+            owners = {tool: {key for key, node in nodes.items()
+                             for binding in node["bindings"] if tool in binding["tools"]}
+                      for tool in required}
+            for tool, keys in sorted(owners.items()):
+                if entry in keys:
+                    continue
+                reachable = set(keys)
+                for _ in nodes:
+                    reachable.update(key for key, node in nodes.items()
+                                     if reachable.intersection(node["calls"]))
+                routes = [key for key in nodes[entry]["calls"] if key in reachable]
+                if routes:
+                    targets = "、".join(nodes[key]["name"] + "（" + key + "）" for key in routes)
+                    instruction += f"入口没有绑定 {tool}，请先用 call_agent 将原问题和查询条件委派给 {targets}，要求实际调用 {tool} 并返回原始证据。其他工具的汇总不能代替该查询。"
         answer, sid, turn_id = execute(c, v, message + "\n\n" + instruction, allow_tools, entry,
                                        session_id, include_trace=True, history=history)
         try:
-            evidence = verify_fresh_mcp(c, sid, turn_id, v["ids"][entry], approved, required)
+            evidence = verify_fresh_mcp(c, sid, turn_id, v["ids"][entry], approved, required, requested_ids, answer)
         except (httpx.HTTPError, ValueError, KeyError):
             evidence = {"passed": False, "reason": "trace_unavailable", "trace_id": turn_id}
+        receipts = evidence.pop("payout_receipts", [])
+        if receipts:
+            answer += "\n\n### 本轮银行流水明细\n\n" + "\n\n".join(receipts)
         return {**result, "session_id": sid, "monitor_url": monitor_link(sid, evidence.get("root_task_id")),
                 "response": answer if evidence["passed"] else None,
                 "acceptance": evidence}
@@ -652,11 +755,54 @@ def serve_http():
     uvicorn.run(protected, host="127.0.0.1", port=8765, access_log=False)
 
 
+def serve_remote():
+    import hashlib
+    import uvicorn
+    from starlette.responses import PlainTextResponse
+
+    base = gateway_url()
+    if not base.startswith("https://"):
+        raise SystemExit("远程 MCP 需要配置 HTTPS 平台地址")
+    server.settings.transport_security.allowed_hosts = [urlsplit(base).netloc]
+    app = server.streamable_http_app()
+
+    async def protected(scope, receive, send):
+        if scope["type"] != "http":
+            return await app(scope, receive, send)
+        headers = dict(scope["headers"])
+        auth = headers.get(b"authorization", b"")
+        if b"origin" in headers or not re.fullmatch(rb"Bearer hy_skill_[A-Za-z0-9_-]{43}", auth):
+            return await PlainTextResponse("Unauthorized", 401)(scope, receive, send)
+        token = auth[7:].decode("ascii")
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+            try:
+                response = await client.get(base + "/api/agents", headers={"Authorization": auth.decode("ascii")})
+            except httpx.RequestError:
+                return await PlainTextResponse("Platform unavailable", 503)(scope, receive, send)
+        if response.status_code != 200:
+            status = 401 if response.status_code in (401, 403) else 503
+            return await PlainTextResponse("Authorization failed", status)(scope, receive, send)
+        current = request_token.set(token)
+        state = wf.state_root.set(wf.ROOT / hashlib.sha256(auth).hexdigest())
+        try:
+            await app(scope, receive, send)
+        finally:
+            wf.state_root.reset(state)
+            request_token.reset(current)
+
+    uvicorn.run(protected, host="0.0.0.0", port=8765, access_log=False, proxy_headers=False)
+
+
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--http", action="store_true")
-    if parser.parse_args().http:
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--http", action="store_true")
+    modes.add_argument("--remote", action="store_true")
+    args = parser.parse_args()
+    if args.remote:
+        serve_remote()
+    elif args.http:
         serve_http()
     else:
         server.run(transport="stdio")

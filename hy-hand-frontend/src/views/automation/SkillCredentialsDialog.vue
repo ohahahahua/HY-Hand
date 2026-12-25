@@ -5,14 +5,13 @@
       <section class="setup-card">
         <div class="card-heading">
           <div>
-            <h3>安装包</h3>
-            <p>复制安装提示给 Codex 或其他支持 Skill 的客户端。</p>
+            <h3>Skill 安装</h3>
+            <p>将安装提示发给支持 Skill 的客户端。</p>
           </div>
-          <el-button type="primary" @click="copyWithFallback(installPrompt, $event)">复制安装提示</el-button>
+          <el-button type="primary" @click="copyWithFallback(installPrompt, $event)">复制 Skill 安装提示</el-button>
         </div>
         <div class="resource-links">
           <el-link :underline="false" href="/skills/hy-hand-builder.zip" download><el-icon><Download /></el-icon> Skill 安装包</el-link>
-          <el-link :underline="false" href="/skills/hy-hand-builder-client.zip" download><el-icon><Download /></el-icon> MCP 客户端</el-link>
           <el-link :underline="false" href="/skills/hy-hand-builder/INSTALL.txt" target="_blank" rel="noreferrer">接入说明</el-link>
         </div>
         <el-input v-if="showInstallPrompt" class="clipboard-preview" :model-value="installPrompt" type="textarea" :rows="6" readonly aria-label="LLM 安装提示" />
@@ -21,14 +20,17 @@
       <section v-if="isAdmin" class="setup-card">
         <div class="card-heading">
           <div>
-            <h3>客户端凭证</h3>
+            <h3>远程 MCP 接入</h3>
             <p>为需要运行工作流或配置定时任务的客户端生成 Token。</p>
           </div>
+        </div>
+        <div class="resource-links">
+          <el-link :underline="false" @click="copyWithFallback(remoteUrl, $event)">{{ remoteUrl }} · 复制地址</el-link>
         </div>
         <el-alert v-if="!secure" class="transport-note" title="请从本机或 HTTPS 地址生成 Token，连接管理 MCP。" type="info" :closable="false" show-icon />
         <el-form v-else class="credential-form" label-position="top" @submit.prevent="issue">
           <el-form-item label="客户端">
-            <el-input v-model="name" placeholder="例如 Codex · 工作电脑" maxlength="80" />
+            <el-input v-model="name" placeholder="例如 工作电脑" maxlength="80" />
           </el-form-item>
           <el-form-item label="有效期">
             <el-select v-model="days">
@@ -40,13 +42,14 @@
 
         <section v-if="issued" class="issued">
           <h4>Token 已生成</h4>
-          <p>完整 Token 只显示一次。请将安装信息交给你授权的客户端。</p>
+          <p>完整 Token 只显示一次。MCP 安装提示词和 JSON 均包含 Token，请仅发送给你授权的客户端。</p>
           <div class="actions">
-            <el-button type="primary" @click="copyWithFallback(authorizedPrompt, $event, true)">复制给 LLM（含 Token）</el-button>
-            <el-button @click="copyWithFallback(command, $event, true)">复制 PowerShell 命令</el-button>
-            <el-button link @click="showAuthorizedPrompt = !showAuthorizedPrompt">{{ showAuthorizedPrompt ? '收起' : '查看内容' }}</el-button>
+            <el-button type="primary" @click="copyWithFallback(issued.token, $event, true)">复制 Token</el-button>
+            <el-button @click="copyWithFallback(mcpInstallPrompt, $event, true)">复制 MCP 安装提示词</el-button>
+            <el-button @click="copyWithFallback(mcpJson, $event, true)">复制 MCP JSON</el-button>
+            <el-button link @click="toggleMcpPrompt">{{ showAuthorizedPrompt ? '收起' : '查看内容' }}</el-button>
           </div>
-          <el-input v-if="showAuthorizedPrompt" class="clipboard-preview" :model-value="authorizedPrompt" type="textarea" :rows="7" readonly aria-label="带 Token 的 LLM 安装信息" />
+          <el-input v-if="showAuthorizedPrompt" class="clipboard-preview" :model-value="credentialPreview" type="textarea" :rows="7" readonly aria-label="MCP 接入信息" />
         </section>
 
         <div class="credential-list" v-loading="loading">
@@ -102,50 +105,50 @@ const loading = ref(false)
 const issuing = ref(false)
 const showHistory = ref(false)
 const showInstallPrompt = ref(false)
-const showAuthorizedPrompt = ref(false)
+const credentialPreview = ref('')
+const showAuthorizedPrompt = computed(() => Boolean(credentialPreview.value))
 let generation = 0
 
 const platform = window.location.origin
 const asset = (path: string) => new URL(`/skills/${path}`, platform).href
-const packageLinks = [
-  `Skill 包：${asset('hy-hand-builder.zip')}`,
-  `MCP 客户端包：${asset('hy-hand-builder-client.zip')}`,
-  `接入说明：${asset('hy-hand-builder/INSTALL.txt')}`,
-].join('\n')
-const installPrompt = [
-  '请在当前客户端安装 HY-Hand Builder Skill。先下载并解压 Skill ZIP，把 hy-hand-builder 整个目录导入当前客户端的 Skill 目录，确认里面包含 SKILL.md 和 example.json，并返回安装位置。',
-  packageLinks,
-  '如果已授权连接 HY-Hand 管理 MCP，请用 get_builder_skill、list_resources 验证。否则先完成 Skill 安装，再提示我通过安全凭证配置完成 MCP 接入。',
-].join('\n\n')
+const remoteUrl = new URL('/mcp/builder', platform).href
+const mcpJson = computed(() => issued.value
+  ? JSON.stringify({
+      mcpServers: {
+        hy_hand: {
+          type: 'http',
+          url: remoteUrl,
+          headers: { Authorization: 'Bearer ' + issued.value.token },
+        },
+      },
+    }, null, 2)
+  : '')
+const mcpInstallPrompt = computed(() => issued.value
+  ? [
+      '请在当前客户端配置 HY-Hand 远程管理 MCP，连接类型为 Streamable HTTP。',
+      '服务地址 ' + remoteUrl,
+      '认证方式为 Bearer Token，请将以下 Token 存入客户端的安全凭证配置，避免在回复、日志或普通配置文件中回显。',
+      issued.value.token,
+      '先检查现有连接，避免重复注册。配置完成后调用 get_builder_skill 和 list_resources 验证连接，告诉我验证结果。如果需要重启客户端或手动配置，请说明具体步骤。',
+    ].join('\n\n')
+  : '')
 
-const psQuote = (value: string) => `'${value.replace(/'/g, "''")}'`
-const command = computed(() => {
-  if (!issued.value) return ''
-  const script = asset('hy-hand-builder/install.ps1')
-  return [
-    "$hyInstall = Join-Path $env:TEMP 'hy-hand-builder-install.ps1'",
-    `Invoke-WebRequest -UseBasicParsing -Uri ${psQuote(script)} -OutFile $hyInstall -MaximumRedirection 0 -ErrorAction Stop`,
-    `& $hyInstall -Platform ${psQuote(platform)} -Token ${psQuote(issued.value.token)}`,
-  ].join('\n')
-})
-const authorizedPrompt = computed(() => {
-  if (!issued.value) return ''
-  return [
-    '请在当前运行环境下载安装 HY-Hand Builder Skill，并配置 stdio 管理 MCP。请执行安装和连通性验证，保护凭证，避免在回复、日志、仓库或普通配置文件中回显 Token。',
-    packageLinks,
-    `平台地址：${platform}\nSkill Token：${issued.value.token}`,
-    'Windows 可执行以下 PowerShell 命令。其他系统请解压 MCP 客户端，按接入说明设置 command 和 args，并使用客户端的安全凭证配置注入 HY_HAND_ACCESS_TOKEN。',
-    '```powershell\n' + command.value + '\n```',
-    '完成后调用 get_builder_skill 和 list_resources，汇报是否连接成功。如果当前环境无法访问平台地址或执行安装，请说明缺少的条件。',
-  ].join('\n\n')
-})
+function toggleMcpPrompt() {
+  credentialPreview.value = showAuthorizedPrompt.value ? '' : mcpInstallPrompt.value
+}
+
+const installPrompt = [
+  '请下载并解压 HY-Hand Builder Skill 安装包，将 hy-hand-builder 目录安装到当前客户端的 Skill 目录。',
+  asset('hy-hand-builder.zip'),
+  '确认安装目录中包含 SKILL.md 和 example.json，告诉我安装位置及是否需要重启客户端。',
+].join('\n\n')
 const inactiveRows = computed(() => rows.value.filter(row => status(row) !== '有效'))
 const visibleRows = computed(() => showHistory.value ? inactiveRows.value : rows.value.filter(row => status(row) === '有效'))
 
 function clearSecret() {
   generation++
   issued.value = undefined
-  showAuthorizedPrompt.value = false
+  credentialPreview.value = ''
 }
 
 function status(row: Credential) {
@@ -176,7 +179,7 @@ async function issue() {
   const requestGeneration = ++generation
   issuing.value = true
   issued.value = undefined
-  showAuthorizedPrompt.value = false
+  credentialPreview.value = ''
   try {
     const result = await http.post<IssuedCredential>(endpoint, { name: name.value.trim(), days: days.value })
     if (props.modelValue && requestGeneration === generation) {
@@ -231,7 +234,7 @@ async function copyWithFallback(text: string, event: MouseEvent, containsToken =
       }
       showInstallPrompt.value = true
     } else {
-      showAuthorizedPrompt.value = true
+      credentialPreview.value = text
     }
     ElMessage.warning('浏览器未允许复制，可选中显示的内容手动复制。')
     return

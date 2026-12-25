@@ -12,14 +12,15 @@
 
 ```powershell
 $demo = (Resolve-Path 'docs/demo/settlement-reconciliation').Path
-$data = Join-Path $demo 'data'
+docker build -t hy-monthly-api:1 -f (Join-Path $demo 'Dockerfile.api') $demo
 $network = 'hy-hand_hy-hand-dev'
 $image = 'hy-settlement-demo-mcp:replay'
-$mount = "type=bind,source=$data,target=/data,readonly"
+docker run -d --name hy-monthly-api --network $network hy-monthly-api:1
+$endpoint = 'HY_MONTHLY_API=http://hy-monthly-api:8080/v1/monthly'
 docker build -t $image -f (Join-Path $demo 'Dockerfile.mcp') $demo
-docker run -d --name hy-settlement-demo-mcp --network $network --mount $mount $image
-docker run -d --name hy-order-evidence-demo-mcp --network $network --mount $mount -e HY_DEMO_ORDER_LOOKUP=1 $image
-docker run -d --name hy-payout-evidence-demo-mcp --network $network --mount $mount -e HY_DEMO_PAYOUT_LOOKUP=1 $image
+docker run -d --name hy-settlement-demo-mcp --network $network -e $endpoint $image
+docker run -d --name hy-order-evidence-demo-mcp --network $network -e $endpoint -e HY_DEMO_ORDER_LOOKUP=1 $image
+docker run -d --name hy-payout-evidence-demo-mcp --network $network -e $endpoint -e HY_DEMO_PAYOUT_LOOKUP=1 $image
 ```
 
 管理员在 **MCP 管理**里注册并启用下面三个服务，类型为外部 MCP。已有同名容器或配置时复用并核对地址。

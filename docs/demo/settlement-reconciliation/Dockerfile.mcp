@@ -1,4 +1,4 @@
-FROM golang:1.25-alpine AS build
+FROM golang:1.25-bookworm AS build
 WORKDIR /src
 COPY mcp_server.go .
 RUN CGO_ENABLED=0 go build -trimpath -o /settlement-mcp mcp_server.go
